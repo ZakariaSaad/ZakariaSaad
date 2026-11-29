@@ -27,7 +27,7 @@ from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 class Messages(dict):
   def __init__(self, model, *, speed=20., enabled=True):
     services = ('radarState', 'controlsState', 'carState', 'carControl', 'selfdriveState',
-                'carStateSP', 'liveMapDataSP', 'gpsLocationExternal', 'gpsLocation')
+                'carStateSP', 'liveMapDataSP', 'gpsLocationExternal', 'gpsLocation', 'vehicleParameters')
     super().__init__((name, getattr(messaging.new_message(name), name)) for name in services)
     self['modelV2'] = model
     self['carState'].vEgo = speed
@@ -95,8 +95,6 @@ def test_native_bigv2_braking_ignores_obsolete_mode_files(old_mode):
   assert control.mpc.source == LongitudinalPlanSource.e2e
   assert control.output_a_target == pytest.approx(-3.)
   assert not hasattr(control, 'dec')
-  # The planner no longer needs calibration/steering-angle or deprecated mode fields.
-  assert 'vehicleParameters' not in sm
 
 
 def test_bigv2_stopping_and_ordinary_fallback_share_planner_interface():

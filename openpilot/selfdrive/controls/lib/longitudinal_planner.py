@@ -206,6 +206,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       self.v_desired_filter.x = v_ego
       self.output_a_target = np.clip(sm['carState'].aEgo, accel_clip[0], accel_clip[1])
       self.a_cruise = self.output_a_target
+      self.reset_model_accel()
 
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
@@ -263,7 +264,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
       action_t=self.bosch_a_smooth.action_t(self.CP.longitudinalActuatorDelay) if self.bosch_a_wired else action_t)
     output_should_stop_mpc = (bool(self.v_desired_trajectory[0] < self.nrdr.v_ego_stopping and output_a_target_mpc < 0.1)
                               if self.nrdr is not None else should_stop(v_ego, output_a_target_mpc))
-    output_a_target_e2e = sm['modelV2'].action.desiredAcceleration
+    curve_offset = self.curve_accel_offset(sm)
+    output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
     if self.nrdr is not None:
       output_a_target_e2e = self.nrdr.launch_accel(
@@ -283,7 +285,7 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
                           if self.nrdr is not None else should_stop(v_ego, self.a_cruise))
 
     output_a_target_e2e = LongitudinalPlannerSP.apply_accel_boost(
-      self, sm, output_a_target_e2e, output_a_target_mpc, self.a_cruise,
+      self, sm, output_a_target_e2e, output_a_target_mpc, self.a_cruise, curve_offset,
     )
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),

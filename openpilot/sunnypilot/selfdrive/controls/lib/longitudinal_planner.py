@@ -10,6 +10,7 @@ from opendbc.car import structs
 from openpilot.common.constants import CV
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
+from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.sunnypilot.selfdrive.controls.lib.accel_boost import AccelBoostSP
 from openpilot.sunnypilot.selfdrive.controls.lib.e2e_alerts_helper import E2EAlertsHelper
 from openpilot.sunnypilot.selfdrive.controls.lib.smart_cruise_control.smart_cruise_control import SmartCruiseControl
@@ -33,6 +34,7 @@ class LongitudinalPlannerSP:
     self.e2e_alerts_helper = E2EAlertsHelper()
     self.accel_boost_sp = AccelBoostSP()
     self.openpilot_longitudinal = CP.openpilotLongitudinalControl
+    self.curve_speed = CurveSpeed(mpc.dt)
 
     self.output_v_target = 0.
     self.output_a_target = 0.
@@ -80,15 +82,27 @@ class LongitudinalPlannerSP:
     self.events_sp.clear()
     self.e2e_alerts_helper.update(sm, self.events_sp)
 
-  def apply_accel_boost(self, sm, e2e_accel, mpc_accel, cruise_accel):
+  def reset_model_accel(self) -> None:
+    self.curve_speed.reset()
+    if self.openpilot_longitudinal and self.accel_boost_sp.enabled:
+      self.accel_boost_sp.reset()
+
+  def curve_accel_offset(self, sm: messaging.SubMaster) -> float:
+    # update_targets has refreshed the SCC Vision setting, including between curves.
+    if not self.openpilot_longitudinal or self.scc.vision.enabled:
+      self.curve_speed.reset()
+      return 0.0
+    return self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
+
+  def apply_accel_boost(self, sm, e2e_accel, mpc_accel, cruise_accel, curve_offset=0.0):
     # Donor path: explicitly enabled SP boost only; disabled remains identity.
     # The baseline path still uses its original AccelBoost/PAB lifecycle above.
     if self.accel_boost_sp is not None and self.accel_boost_sp.enabled and self.openpilot_longitudinal:
       # The donor's Econ personality bypasses SP boost and clears its state.
       if sm['selfdriveState'].personality == log.LongitudinalPersonality.econ:
-        self.accel_boost_sp.boost = self.accel_boost_sp.total_boost = 0.0
+        self.accel_boost_sp.reset()
         return e2e_accel
-      return self.accel_boost_sp.update(sm, e2e_accel, mpc_accel, cruise_accel)
+      return self.accel_boost_sp.update(sm, e2e_accel, mpc_accel, cruise_accel, curve_offset)
     return e2e_accel
 
   def publish_longitudinal_plan_sp(self, sm: messaging.SubMaster, pm: messaging.PubMaster) -> None:

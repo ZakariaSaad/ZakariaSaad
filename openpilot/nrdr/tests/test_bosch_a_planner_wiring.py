@@ -141,13 +141,9 @@ def submaster(frame, *, v_ego=22.0, a_ego=-0.2, v_cruise_kph=100.0, personality=
 
 
 def build(CP):
-  """The real nrdr LongitudinalPlanner with the recording solver; only the optional map/remote base class is isolated."""
-  with patch.object(long_mpc, "AcadosOcpSolverCython", RecordingSolver), \
-       patch.object(LongitudinalPlannerSP, "__init__", lambda *_: None), \
-       patch.object(LongitudinalPlannerSP, "update", lambda *_: None), \
-       patch.object(LongitudinalPlannerSP, "update_targets", lambda self, sm, v, a, cruise: (cruise, a)):
+  """Construct the full planner with a recording solver so its shared longitudinal state is initialized."""
+  with patch.object(long_mpc, "AcadosOcpSolverCython", RecordingSolver):
     planner = longitudinal_planner.LongitudinalPlanner(CP, custom.CarParamsSP.new_message(), init_v=22.0)
-  planner.accel_boost_sp = None  # attribute the isolated SP base __init__ would have set
   if hasattr(planner, "bosch_a_clock_ns"):
     planner.bosch_a_clock_ns = lambda: NOW_NS
   return planner

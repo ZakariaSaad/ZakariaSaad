@@ -14,7 +14,7 @@ class AccelBoost:
     self.boost_this_override = 0.0
     self.boost_eligible = False
 
-  def update(self, sm, output_a_target_e2e, output_a_target_mpc, a_cruise):
+  def update(self, sm, output_a_target_e2e, output_a_target_mpc, a_cruise, curve_offset=0.0):
     enabled = sm['selfdriveState'].enabled
     gas_pressed = sm['carState'].gasPressed
     v_ego = sm['carState'].vEgo
@@ -22,10 +22,11 @@ class AccelBoost:
     boost_scale = speed_scale * np.interp(output_a_target_e2e, [-1.0, -0.5, 5.0], [0.0, 1.0, 1.0], right=0.0)
     model_limited = output_a_target_e2e + self.total_boost * boost_scale < min(output_a_target_mpc, a_cruise) - 0.1
 
-    if not enabled or not gas_pressed:
+    boost_allowed = curve_offset == 0.0
+    if not enabled or not gas_pressed or not boost_allowed:
       self.boost_this_override = 0.0
       # Latch eligibility before the override changes the lead plan.
-      self.boost_eligible = enabled and model_limited
+      self.boost_eligible = enabled and boost_allowed and model_limited
 
     if not enabled:
       self.total_boost = 0.0
@@ -35,4 +36,4 @@ class AccelBoost:
       self.total_boost += increase
       self.boost_this_override += increase
 
-    return output_a_target_e2e + self.total_boost * boost_scale
+    return output_a_target_e2e + self.total_boost * boost_scale if boost_allowed else output_a_target_e2e
