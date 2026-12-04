@@ -8,7 +8,7 @@ from openpilot.common.realtime import Ratekeeper, DT_MDL
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
-from openpilot.selfdrive.controls.radard import _LEAD_ACCEL_TAU
+from openpilot.selfdrive.controls.radard import KalmanParams, RADAR_TO_CAMERA, Track
 
 
 class Plant:
@@ -26,7 +26,7 @@ class Plant:
       Plant.plan = messaging.sub_sock('longitudinalPlan')
       Plant.messaging_initialized = True
 
-    self.v_lead_prev = 0.0
+    self.track = None
 
     self.distance = 0.
     self.speed = speed
@@ -58,7 +58,7 @@ class Plant:
   def current_time(self):
     return float(self.rk.frame) / self.rate
 
-  def step(self, v_lead=0.0, prob_lead=1.0, v_cruise=50.):
+  def step(self, v_lead=0.0, prob_lead=1.0, v_cruise=50., model_prediction=None):
     # ******** publish a fake model going straight and fake calibration ********
     # note that this is worst case for MPC, since model will delay long mpc by one time step
     radar = messaging.new_message('radarState')
@@ -70,39 +70,28 @@ class Plant:
     live_map_data_sp = messaging.new_message('liveMapDataSP')
     gps_data = messaging.new_message('gpsLocation')
     car_control = messaging.new_message('carControl')
-    a_lead = (v_lead - self.v_lead_prev)/self.ts
-    self.v_lead_prev = v_lead
-
-    if self.lead_relevancy:
-      d_rel = np.maximum(0., self.distance_lead - self.distance)
-      v_rel = v_lead - self.speed
-      if self.only_radar:
-        status = True
-      elif prob_lead > .5:
-        status = True
-      else:
-        status = False
-    else:
-      d_rel = 200.
-      v_rel = 0.
+    if self.only_radar or not self.lead_relevancy:
       prob_lead = 0.0
-      status = False
-
-    lead = log.RadarState.LeadData.new_message()
-    lead.dRel = float(d_rel)
-    lead.yRel = 0.0
-    lead.vRel = float(v_rel)
-    lead.vLead = float(v_lead)
-    lead.vLeadK = float(v_lead)
-    lead.aLeadK = float(a_lead)
-    # TODO use real radard logic for this
-    lead.aLeadTau = float(_LEAD_ACCEL_TAU)
-    lead.present = status
-    lead.modelProb = float(prob_lead)
-    lead.radar = True
+    d_rel = max(0., self.distance_lead - self.distance) if self.lead_relevancy else 200.
+    v_rel = v_lead - self.speed if self.lead_relevancy else 0.
+    if self.track is None:
+      self.track = Track(0, v_lead, KalmanParams(DT_MDL))
+    self.track.update(d_rel, 0., v_rel, v_lead)
+    lead = log.RadarState.LeadData(**self.track.get_RadarState(float(prob_lead)))
+    lead.present = bool(self.lead_relevancy and (self.only_radar or prob_lead > 0.5))
     if not self.only_lead2:
       radar.radarState.leadOne = lead
     radar.radarState.leadTwo = lead
+
+    if model_prediction is not None:
+      dx, v, a = model_prediction
+      for j, model_lead in enumerate(model.modelV2.init('leadsV3', len(ModelConstants.LEAD_T_OFFSETS))):
+        model_lead.prob = 0. if self.only_lead2 and j != 1 else float(prob_lead)
+        model_lead.probTime = ModelConstants.LEAD_T_OFFSETS[j]
+        model_lead.t = ModelConstants.LEAD_T_IDXS
+        model_lead.x = (self.distance_lead - self.distance + RADAR_TO_CAMERA + dx).tolist()
+        model_lead.v = v.tolist()
+        model_lead.a = a.tolist()
 
     # Simulate model predicting slightly faster speed
     # this is to ensure lead policy is effective when model

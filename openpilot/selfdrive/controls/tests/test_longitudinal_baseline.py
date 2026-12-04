@@ -66,12 +66,16 @@ def test_controller_matches_pre_import_through_state_transitions(car_params):
     assert (actual.pid.p, actual.pid.i, actual.pid.f) == (reference.pid.p, reference.pid.i, reference.pid.f)
 
 
-def test_planner_matches_pre_import_mpc(car_params, monkeypatch):
+def test_planner_without_model_leads_matches_pre_import_mpc(car_params, monkeypatch):
   actual = longitudinal_planner.LongitudinalPlanner(*car_params, init_v=20.)
   with monkeypatch.context() as context:
     context.setattr(longitudinal_planner, "LongitudinalMpc", load_fixture("baseline_long_mpc_d0d58d284.py.txt").LongitudinalMpc)
     reference = longitudinal_planner.LongitudinalPlanner(*car_params, init_v=20.)
+  # The frozen MPC takes radarState only. Compare the radar-only path on identical inputs.
+  original_update = reference.mpc.update
+  reference.mpc.update = lambda model, radarstate, personality: original_update(radarstate, personality=personality)
   sm = helpers.Messages(model_message())
+  sm["modelV2"].leadsV3 = []
   cs, md = sm["carState"], sm["modelV2"]
   for frame in range(80):
     md.action.desiredAcceleration = -1.8 if 25 <= frame < 45 else 0.7

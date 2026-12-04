@@ -1,5 +1,10 @@
 import numpy as np
+from openpilot.common.realtime import DT_MDL
+from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.test.longitudinal_maneuvers.plant import Plant
+
+
+LEAD_STEPS = (np.asarray(ModelConstants.LEAD_T_IDXS) / DT_MDL).astype(int)
 
 
 class Maneuver:
@@ -21,6 +26,16 @@ class Maneuver:
     self.personality = kwargs.get("personality", 0)
     self.force_decel = kwargs.get("force_decel", False)
 
+    # Extend the model prediction beyond the maneuver so even its last frame has a full horizon.
+    lead_t = np.arange(round(duration / DT_MDL) + LEAD_STEPS[-1] + 1) * DT_MDL
+    model_speeds = kwargs.get("model_speed_lead_values")
+    if model_speeds is None:
+      self.model_v_lead = np.interp(lead_t, self.breakpoints, self.speed_lead_values)
+      self.model_a_lead = np.diff(self.model_v_lead, prepend=0.) / DT_MDL
+    else:
+      self.model_v_lead = np.interp(lead_t, kwargs.get("model_breakpoints", self.breakpoints), model_speeds)
+      self.model_a_lead = np.diff(self.model_v_lead, prepend=self.model_v_lead[0]) / DT_MDL
+    self.model_x_lead = np.cumsum(np.r_[self.distance_lead, self.model_v_lead[:-1] * DT_MDL])
     self.duration = duration
     self.title = title
 
@@ -43,7 +58,10 @@ class Maneuver:
       speed_lead = np.interp(plant.current_time, self.breakpoints, self.speed_lead_values)
       prob_lead = np.interp(plant.current_time, self.breakpoints, self.prob_lead_values)
       cruise = np.interp(plant.current_time, self.breakpoints, self.cruise_values)
-      log = plant.step(speed_lead, prob_lead, cruise)
+      future = plant.rk.frame + LEAD_STEPS
+      model_dx = self.model_x_lead[future] - self.model_x_lead[plant.rk.frame]
+      log = plant.step(speed_lead, prob_lead, cruise,
+                       model_prediction=(model_dx, self.model_v_lead[future], self.model_a_lead[future]))
 
       d_rel = log['distance_lead'] - log['distance'] if self.lead_relevancy else 200.
       v_rel = speed_lead - log['speed'] if self.lead_relevancy else 0.
