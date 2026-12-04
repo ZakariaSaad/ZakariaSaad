@@ -6,7 +6,8 @@ from opendbc.car.honda.honda_meps_angle_mode import ANGLE_MODE_PARAM, angle_mode
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.meps.protocol import V3_DRIVE, V3_STANDBY
-from opendbc.car.honda.values import ATM_EPS_VERSION, CAR, DBC, CarControllerParams
+from opendbc.car.honda.radar_interface import RadarInterface
+from opendbc.car.honda.values import ATM_EPS_VERSION, CAR, DBC, CarControllerParams, HondaFlags, HondaSafetyFlags
 from opendbc.sunnypilot.car.honda.values_ext import HondaFlagsSP
 from opendbc.sunnypilot.car.interfaces import setup_interfaces
 
@@ -19,12 +20,14 @@ def eps(version=ATM_EPS_VERSION, address=0x18DA30F1, **kwargs):
   return structs.CarParams.CarFw(ecu="eps", fwVersion=version, brand="honda", address=address, **kwargs)
 
 
-def startup(firmware, setting=None, alpha=False):
+def startup(firmware, setting=None, alpha=False, **settings):
   fingerprint = gen_empty_fingerprint()
   cp = CarInterface.get_params(INSIGHT, fingerprint, firmware, alpha, False, False)
   cp.carFw = firmware
   cp_sp = CarInterface.get_params_sp(cp, INSIGHT, fingerprint, firmware, alpha, False, False)
-  setup_interfaces(CarInterface, cp, cp_sp, [] if setting is None else [{ANGLE_MODE_PARAM: int(setting)}])
+  if setting is not None:
+    settings[ANGLE_MODE_PARAM] = int(setting)
+  setup_interfaces(CarInterface, cp, cp_sp, [settings])
   return cp, cp_sp
 
 
@@ -41,6 +44,30 @@ def test_angle_startup(setting, alpha):
   assert cp.lateralTuning.which() == "pid"
   assert (cp.lateralTuning.pid.kpV[0], cp.lateralTuning.pid.kiV[0]) == pytest.approx((0.6, 0.18))
   assert CarControllerParams(cp).STEER_MAX == 3840
+
+
+@pytest.mark.parametrize("live_gas", [False, True])
+@pytest.mark.parametrize("alpha,force_stock", [(False, False), (True, False), (True, True)])
+def test_longitudinal_startup_with_retired_radar_setting(alpha, force_stock, live_gas):
+  cp, sp = startup([eps()], alpha=alpha, HondaLiveLearningGas=live_gas, HondaEnforceStockLongitudinal=force_stock, HondaBoschARadar=1)
+  openpilot_long = alpha and not force_stock
+  assert cp.openpilotLongitudinalControl == openpilot_long
+  assert cp.pcmCruise == (not openpilot_long)
+  assert bool(cp.flags & HondaFlags.MVL_LONGITUDINAL) == (openpilot_long and live_gas)
+  assert bool(cp.safetyConfigs[-1].safetyParam & HondaSafetyFlags.BOSCH_LONG) == openpilot_long
+  assert angle_mode(cp) and cp.safetyConfigs[-1].safetyParam & HondaSafetyFlags.MEPS_ANGLE
+  assert cp.radarUnavailable and Bus.radar not in DBC[INSIGHT]
+  radar = RadarInterface(cp, sp)
+  assert radar.rcp is None
+  for _ in range(4):
+    assert radar.update([]) is None
+  assert len(radar.update([]).points) == 0
+
+
+def test_recorded_insight_with_radar_marked_available():
+  cp, sp = startup([eps()])
+  cp.radarUnavailable = False
+  assert RadarInterface(cp, sp).rcp is None
 
 
 @pytest.mark.parametrize("firmware", [
