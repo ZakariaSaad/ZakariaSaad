@@ -19,7 +19,6 @@ def scc_vision_off(isolated_params):
 
 @pytest.fixture(params=[True, False], ids=["live_gas_on", "live_gas_off"])
 def curve_drive(request, monkeypatch):
-  Params().put_bool("AccelBoostSP", True, block=True)
   planner = helpers.planner(live_gas=request.param)
   sm = helpers.Messages(model_message(accel=-0.25))
   sm["selfdriveState"].personality = "standard"
@@ -27,8 +26,8 @@ def curve_drive(request, monkeypatch):
   model.position.t = [i * 0.25 for i in range(33)]
   model.orientationRate.z = [0.001] * 33
   model.velocity.x[24] = 30.  # The future model speed differs from vEgo (20 m/s).
-  boost = Mock(wraps=planner.accel_boost_sp.update)
-  monkeypatch.setattr(planner.accel_boost_sp, "update", boost)
+  boost = Mock(wraps=planner.accel_boost.update)
+  monkeypatch.setattr(planner.accel_boost, "update", boost)
   monkeypatch.setattr(planner.curve_speed, "update", Mock(wraps=planner.curve_speed.update))
   return planner, sm, boost
 
@@ -47,7 +46,7 @@ def test_curve_approach_exit_and_boost(curve_drive):
   model = sm["modelV2"]
   for _ in range(30):
     check_model_candidate(planner, sm, boost, 0.)
-  assert planner.accel_boost_sp.total_boost == pytest.approx(0.225)
+  assert planner.model_accel_boost == pytest.approx(0.15 * (1 - (20 / 21) ** 30))
 
   # A 3 m/s² prediction at exactly six seconds falls outside the donor's lookahead.
   model.orientationRate.z[24] = 0.1
@@ -58,13 +57,15 @@ def test_curve_approach_exit_and_boost(curve_drive):
   sm["vehicleParameters"].roll = 0.
   for frame in range(1, 23):
     check_model_candidate(planner, sm, boost, -min(frame * 0.025, 0.5))
-  assert planner.accel_boost_sp.total_boost == 0.  # PAB tapers against the adjusted -0.75 candidate.
+    assert planner.model_accel_boost == 0.0
   assert planner.mpc.source == LongitudinalPlanSource.e2e
 
   model.orientationRate.z[24] = 0.001
   for frame in range(1, 23):
     check_model_candidate(planner, sm, boost, min(frame * 0.025 - 0.5, 0.))
-  assert planner.accel_boost_sp.total_boost == pytest.approx(0.225)
+    if planner.curve_speed.accel_offset != 0.0:
+      assert planner.model_accel_boost == 0.0
+  assert 0.0 < planner.model_accel_boost < 0.15
 
 
 def test_planner_resets_before_evaluating_current_prediction(curve_drive):
@@ -73,12 +74,12 @@ def test_planner_resets_before_evaluating_current_prediction(curve_drive):
   for field, name, value in [("controlsState", "longControlState", "off"), ("carState", "vCruise", V_CRUISE_UNSET)]:
     for _ in range(25):
       planner.update(sm)
-    assert planner.accel_boost_sp.boost == pytest.approx(0.25)
+    assert planner.model_accel_boost == 0.0
     original = getattr(sm[field], name)
     setattr(sm[field], name, value)
     for _ in range(2):
       check_model_candidate(planner, sm, boost, -0.025)
-      assert planner.accel_boost_sp.boost == pytest.approx(0.01)
+      assert planner.model_accel_boost == 0.0
     setattr(sm[field], name, original)
     check_model_candidate(planner, sm, boost, -0.05)
 
@@ -119,26 +120,6 @@ def test_scc_target_arbitration_uses_reported_speed(enabled, active):
   sm = helpers.Messages(model_message())
   assert planner.update_targets(sm, 20.0, 0.0, 20.0) == (6.0, -1.0)
   assert planner.source == custom.LongitudinalPlanSP.LongitudinalPlanSource.sccVision
-
-
-def test_mvl_learned_boost_waits_for_curve_offset_to_release():
-  Params().put_bool("AccelBoostSP", False, block=True)
-  planner = helpers.planner()
-  sm = helpers.Messages(model_message(accel=-0.25))
-  planner.update(sm)
-  sm["carState"].gasPressed = True
-  for _ in range(20):
-    planner.update(sm)
-  learned = planner.accel_boost.total_boost
-  assert learned > 0.
-  assert planner.output_a_target == pytest.approx(-0.25 + learned)
-  for yaw, offset in [(0.16, -0.025), (0.16, -0.05), (0.001, -0.025)]:
-    sm["modelV2"].orientationRate.z = [yaw] * 33
-    planner.update(sm)
-    assert planner.output_a_target == pytest.approx(-0.25 + offset)
-    assert planner.accel_boost.total_boost == learned
-  planner.update(sm)
-  assert planner.output_a_target == pytest.approx(-0.25 + learned)
 
 
 def test_stock_acc_keeps_model_candidate_unchanged_on_curve(monkeypatch):

@@ -108,6 +108,7 @@ class Plant:
     # this is to ensure lead policy is effective when model
     # does not predict slowdown
     position = log.XYZTData.new_message()
+    position.t = ModelConstants.T_IDXS
     position.x = [float(x) for x in (self.speed + 0.5) * np.array(ModelConstants.T_IDXS)]
     model.modelV2.position = position
     model.modelV2.action.desiredAcceleration = float(self.acceleration + 0.5)

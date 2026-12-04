@@ -1,3 +1,0 @@
-def update(self, sm: messaging.SubMaster) -> None:
-  self.events_sp.clear()
-  self.e2e_alerts_helper.update(sm, self.events_sp)

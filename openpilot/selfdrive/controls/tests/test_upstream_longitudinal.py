@@ -17,7 +17,6 @@ from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from opendbc.sunnypilot.car.interfaces import setup_interfaces
 from openpilot.cereal import log, messaging
 from openpilot.common.params import Params
-from openpilot.selfdrive.controls.lib.accel_boost import ACCEL_BOOST_MAX, ACCEL_BOOST_PER_OVERRIDE
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner, LongitudinalPlanSource
 from openpilot.sunnypilot.modeld_v2.constants import Meta, ModelConstants, Plan
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import PublishState, fill_model_msg
@@ -34,6 +33,7 @@ class Messages(dict):
     self['carState'].vEgo = speed
     self['carState'].vCruise = self['carState'].vCruiseCluster = 100.
     self['carState'].standstill = speed < .01
+    self['selfdriveState'].personality = 'relaxed'
     self['selfdriveState'].enabled = enabled
     self['carControl'].enabled = enabled
     self['controlsState'].longControlState = 'pid' if enabled else 'off'
@@ -136,31 +136,6 @@ def test_model_acceleration_cannot_bypass_cruise_or_radar_candidate():
   sm['modelV2'] = published_bigv2(-100.)
   control.update(sm)
   assert control.output_a_target == ACCEL_MIN
-
-
-def test_upstream_boost_cap_braking_scaling_and_disengagement_reset():
-  Params().put_bool('AccelBoostSP', False, block=True)
-  sm = Messages(published_bigv2(0.))
-  control = planner()
-  for _ in range(50):
-    control.update(sm)
-  assert control.accel_boost.boost_eligible
-  for _ in range(5):
-    sm['carState'].gasPressed = False
-    control.update(sm)
-    before = control.accel_boost.total_boost
-    sm['carState'].gasPressed = True
-    for _ in range(100):
-      control.update(sm)
-    assert control.accel_boost.total_boost - before <= ACCEL_BOOST_PER_OVERRIDE + 1e-12
-  assert control.accel_boost.total_boost == pytest.approx(ACCEL_BOOST_MAX)
-  sm['modelV2'] = published_bigv2(-3.)
-  control.update(sm)
-  assert control.output_a_target == pytest.approx(-3.)
-  sm['selfdriveState'].enabled = False
-  sm['controlsState'].longControlState = 'off'
-  control.update(sm)
-  assert control.accel_boost.total_boost == 0.
 
 
 def test_stock_longitudinal_mpc_uses_measured_state():

@@ -17,7 +17,7 @@ from openpilot.sunnypilot.system.params_migration import _migrate_model_bundle_s
 
 
 class TestRetiredLongitudinalSettings(OpenpilotTestCase):
-  LEGACY_KEYS = ('ExperimentalMode', 'ExperimentalModeConfirmed', 'DynamicExperimentalControl', 'HondaBoschARadar',
+  LEGACY_KEYS = ('AccelBoostSP', 'ExperimentalMode', 'ExperimentalModeConfirmed', 'DynamicExperimentalControl', 'HondaBoschARadar',
                  'LongPidTuneScaleAggressive', 'LongPidTuneScaleStandard', 'LongPidTuneScaleRelaxed', 'LongPidTuneScaleEcon',
                  'StaticFeedforwardLong', 'HondaStopAccel', 'HondaStoppingDecelRateLong', 'HondaVEgoStopping', 'HondaVEgoStarting',
                  'NrdrRoenAccelerationLimits', 'NrdrCruiseMismatchCorrection', 'NrdrStandstillGapExtra')
@@ -93,18 +93,18 @@ class TestRetiredLongitudinalSettings(OpenpilotTestCase):
     manager._apply_config({'LongitudinalPersonality': base64.b64encode(b'3').decode()})
     assert params.get('LongitudinalPersonality') == 2
 
-  def test_sunnylink_ignores_the_retired_radar_key_in_metadata_and_writes(self):
+  def test_sunnylink_ignores_retired_settings_in_metadata_and_writes(self):
     import gzip
     import json
     from openpilot.sunnypilot.sunnylink.athena import sunnylinkd
 
     params = Params()
-    key = 'HondaBoschARadar'
     metadata = json.loads(gzip.decompress(base64.b64decode(sunnylinkd.getParamsMetadata())))
-    assert key not in json.dumps(metadata)
-    assert key not in sunnylinkd.getParams([key])
-    sunnylinkd.saveParams({key: base64.b64encode(b'1').decode()})
-    assert not Path(params.get_param_path(key)).exists()
+    for key in ('HondaBoschARadar', 'AccelBoostSP'):
+      assert key not in json.dumps(metadata)
+      assert key not in sunnylinkd.getParams([key])
+      sunnylinkd.saveParams({key: base64.b64encode(b'1').decode()})
+      assert not Path(params.get_param_path(key)).exists()
 
   def test_current_backups_exclude_stale_longitudinal_files(self):
     from openpilot.sunnypilot.sunnylink.backups.manager import BackupManagerSP
