@@ -15,6 +15,8 @@ from openpilot.system.ui.widgets import Widget, DialogResult
 from openpilot.system.ui.widgets.confirm_dialog import ConfirmDialog, alert_dialog
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.sunnypilot.sunnylink import insight_eps
+from openpilot.selfdrive.ui.sunnypilot.layouts.settings.insight_angle import ANGLE_DESCRIPTION, ANGLE_SETTINGS, can_edit, saved_value
+from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps import atm_settings
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.selection import FIRMWARE_BUILD
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.steering_sub_layouts.lane_change_settings import LaneChangeSettingsLayout
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.steering_sub_layouts.mads_settings import MadsSettingsLayout
@@ -101,11 +103,27 @@ class SteeringLayout(Widget):
       description=""
     )
 
+    self._angle_mode = toggle_item_sp(
+      title="Angle Mode", description=ANGLE_DESCRIPTION, initial_state=atm_settings.requested(ui_state.params),
+      callback=self._set_angle_mode)
+    self._angle_mode.set_visible(lambda: atm_settings.insight_angle_image(ui_state.CP))
+    self._angle_settings = []
+    for setting in ANGLE_SETTINGS:
+      item = option_item_sp(setting.title, setting.key, 0, setting.maximum, description=setting.description,
+                            value_change_step=setting.step, enabled=lambda s=setting: can_edit(s, ui_state),
+                            label_callback=lambda value, unit=setting.unit: f"{value} {unit}")
+      item.set_visible(lambda: atm_settings.tuning_available(ui_state.CP))
+      self._angle_settings.append(item)
+
     self._insight_eps_toggle = toggle_item_sp(
       title="Insight EPS controller", initial_state=ui_state.params.get_bool(insight_eps.ENABLED),
       callback=self._on_insight_eps, description="Applies on the next drive; OFF uses ordinary sp-steer control.")
     self._insight_eps_confirm = simple_button_item_sp("Confirm installed " + FIRMWARE_BUILD, callback=self._on_insight_confirm, button_width=1000)
+    for torque_control in (self._insight_eps_toggle, self._insight_eps_confirm):
+      torque_control.set_visible(lambda: not atm_settings.insight_angle_image(ui_state.CP))
     items = [
+      self._angle_mode,
+      *self._angle_settings,
       self._insight_eps_toggle,
       self._insight_eps_confirm,
       self._mads_toggle,
@@ -123,6 +141,10 @@ class SteeringLayout(Widget):
       self._nnlc_toggle,
     ]
     return items
+
+  def _set_angle_mode(self, enabled):
+    if atm_settings.insight_angle_image(ui_state.CP):
+      ui_state.params.put_bool(atm_settings.ANGLE_MODE_PARAM, enabled, block=True)
 
   def _on_insight_eps(self, enabled):
     try:
@@ -191,4 +213,7 @@ class SteeringLayout(Widget):
   def show_event(self):
     self._set_current_panel(PanelType.STEERING)
     self._scroller.show_event()
+    self._angle_mode.action_item.set_state(atm_settings.requested(ui_state.params))
+    for setting, item in zip(ANGLE_SETTINGS, self._angle_settings, strict=True):
+      item.action_item.current_value = saved_value(ui_state.params, setting)
     self._insight_eps_toggle.set_description(insight_eps.status(ui_state.params)["description"])

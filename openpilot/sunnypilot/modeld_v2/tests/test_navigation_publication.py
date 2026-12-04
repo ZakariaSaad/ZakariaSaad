@@ -13,6 +13,8 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
+from opendbc.car.honda.honda_meps_angle_mode import apply_angle_mode
+from opendbc.car.honda.values import CAR
 from openpilot.selfdrive.navigation.activation import validate_runtime_permit
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper as OrdinaryDesireHelper
 from openpilot.sunnypilot.selfdrive.controls.lib import auto_lane_change, lane_turn_desire
@@ -57,7 +59,20 @@ class TestNavigationPublication(unittest.TestCase):
       with self.subTest(previous_auto_lane_change=completed):
         self._exercise_transition('candidate_failure', fallback_lane_change=completed)
 
-  def _exercise_transition(self, transition, signal_sequence=None, fallback_lane_change=None):
+  def test_insight_atm_angle_timing_reaches_bigv2_navigation_publication(self):
+    for lookahead_ms, horizon in ((0, .275), (225, .225)):
+      with self.subTest(lookahead_ms=lookahead_ms):
+        published, inputs = self._exercise_transition('healthy', atm_lookahead_ms=lookahead_ms)
+        previous = 0.
+        for message, (frame, model_inputs) in zip(published, inputs, strict=True):
+          np.testing.assert_allclose(model_inputs['action_t'], [horizon, .575])
+          # The donor reseeds its 100 ms filter from measured curvature whenever lateral control disengages.
+          if frame == 2:
+            previous = -.01
+          previous += (1 - np.exp(-.05 / .1)) * (.04 - previous)
+          self.assertAlmostEqual(message['action']['desiredCurvature'], previous)
+
+  def _exercise_transition(self, transition, signal_sequence=None, fallback_lane_change=None, atm_lookahead_ms=None):
     with ExitStack() as stack:
       presented_ids = [1, 2, 4, 5, 7, 8, 10, 11, 13, 16, 19, 22] if transition == 'dropped_frames' else [1, 2, 3]
       exercising_blendful = transition.startswith('blendful_')
@@ -243,6 +258,9 @@ class TestNavigationPublication(unittest.TestCase):
             self.data['carState'].rightBlinker = signal in ('right', 'hazards')
           if transition in ('timing_change', 'eps_off_timing_change'):
             self.data['lateralDelay'].lateralDelay = .1 + camera.frame_id * .01
+          if atm_lookahead_ms is not None:
+            self.data['carControl'].latActive = camera.frame_id != 2
+            self.data['controlsState'].curvature = -.01
           if exercising_blendful and camera.frame_id == 120:
             params.put_bool('Blendful', False)
           if transition == 'blendful_lane_change':
@@ -292,11 +310,20 @@ class TestNavigationPublication(unittest.TestCase):
                           'PubMaster': Mock(return_value=publisher), 'SubMaster': Mock(return_value=messages),
                           'ChestnutGpuState': Mock(return_value=gpu_state), 'DesireHelper': Mock(return_value=DH),
                           'RoadEdgeLaneChangeController': Mock(return_value=SimpleNamespace(update_and_fill=road_edges)),
-                          'load_meta_constants': Mock(return_value=Meta),
-                          'drive_config_for_model': Mock(return_value=None if transition.startswith('eps_off') else object())}.items():
+                          'load_meta_constants': Mock(return_value=Meta)}.items():
         stack.enter_context(patch.object(modeld, name, value))
       stack.enter_context(patch.object(modeld.gc, 'disable'))
-      stack.enter_context(patch.object(modeld.messaging, 'log_from_bytes', return_value=SimpleNamespace(brand='honda', longitudinalActuatorDelay=.2)))
+      if atm_lookahead_ms is None:
+        stack.enter_context(patch.object(modeld, 'drive_config_for_model', return_value=None if transition.startswith('eps_off') else object()))
+        stack.enter_context(patch.object(modeld.messaging, 'log_from_bytes', return_value=SimpleNamespace(brand='honda', longitudinalActuatorDelay=.2)))
+      else:
+        cp = modeld.car.CarParams(brand='honda', carFingerprint=CAR.HONDA_INSIGHT, longitudinalActuatorDelay=.2,
+                                 safetyConfigs=[{'safetyModel': 'hondaBosch'}],
+                                 carFw=[{'ecu': 'eps', 'address': 0x18DA30F1, 'fwVersion': b'39990+TXM+A040\0\0'}])
+        apply_angle_mode(cp, requested=True)
+        self.assertEqual(cp.steerControlType, 'angle')
+        params.values.update(CarParams=cp.to_bytes(), NrdrClarityAngleLookaheadMs=atm_lookahead_ms,
+                             HondaEpsFirmwareDriveConfig={'version': 1, 'enabled': False})
       if transition == 'small_failure':
         with self.assertRaisesRegex(RuntimeError, 'ordinary small inference failure'):
           modeld.main()
@@ -345,15 +372,16 @@ class TestNavigationPublication(unittest.TestCase):
         self.assertEqual(candidate_calls, [], 'Disabled mode must not execute Bigv2, even in shadow')
         self.assertAlmostEqual(published[0]['action']['desiredCurvature'], .02)
       else:
-        self.assertAlmostEqual(published[0]['action']['desiredCurvature'], .04)
         self.assertLess(published[0]['action']['desiredAcceleration'], 0.)
         first_inputs = next(inputs for frame, inputs in captured_inputs if frame == 1)
         self.assertEqual(first_inputs['navigation'][15], 1.)
         self.assertEqual(first_inputs['navigation'][46], 2.5)
         self.assertEqual(first_inputs['nav_map'][0, 0], 128.)
-        expected_lateral_horizon = (modeld.prediction_delay(10.) if not transition.startswith('eps_off') else
-                                    .11 if transition == 'eps_off_timing_change' else .1) + .05 + .025
-        np.testing.assert_allclose(first_inputs['action_t'], [expected_lateral_horizon, .2 + .3 + .05 + .025])
+        if atm_lookahead_ms is None:
+          self.assertAlmostEqual(published[0]['action']['desiredCurvature'], .04)
+          expected_lateral_horizon = (modeld.prediction_delay(10.) if not transition.startswith('eps_off') else
+                                      .11 if transition == 'eps_off_timing_change' else .1) + .05 + .025
+          np.testing.assert_allclose(first_inputs['action_t'], [expected_lateral_horizon, .2 + .3 + .05 + .025])
         if transition in ('timing_change', 'eps_off_timing_change'):
           for frame, inputs in captured_inputs:
             if frame > 0:
@@ -441,6 +469,7 @@ class TestNavigationPublication(unittest.TestCase):
       else:
         numerical_events.assert_not_called()
       self.assertEqual({name for name, _ in sent}, {'modelV2', 'drivingModelData', 'cameraOdometry', 'modelDataV2SP'})
+      return published, [(frame, inputs) for frame, inputs in captured_inputs if frame > 0]
 
 
 if __name__ == '__main__':

@@ -27,6 +27,7 @@ from openpilot.common.realtime import DT_CTRL
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.system.manager.process_config import managed_processes
 from openpilot.selfdrive.car.card import convert_to_capnp
+from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps import atm_settings
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.selection import prepare_drive_config
 from openpilot.selfdrive.test.process_replay.vision_meta import meta_from_camera_state, available_streams
 from openpilot.selfdrive.test.process_replay.capture import ProcessOutputCapture
@@ -372,7 +373,8 @@ def get_car_params_callback(rc, pm, msgs, fingerprint):
       with car.CarParams.from_bytes(cached_params_raw) as _cached_params:
         cached_params = _cached_params
 
-    _CI = get_car(can_recv, lambda _msgs: None, lambda obd: None, params.get_bool("AlphaLongitudinalEnabled"), False, cached_params=cached_params)
+    _CI = get_car(can_recv, lambda _msgs: None, lambda obd: None, params.get_bool("AlphaLongitudinalEnabled"), False, cached_params=cached_params,
+                  init_params_list_sp=[{atm_settings.ANGLE_MODE_PARAM: atm_settings.requested(params)}])
     CP, CP_SP = _CI.CP, _CI.CP_SP
 
   # Match card's publication barrier even when replay fingerprints directly.
@@ -758,6 +760,8 @@ def generate_params_config(lr=None, CP=None, fingerprint=None, custom_params=Non
       if CP.fingerprintSource == "fw":
         params_dict["CarParamsCache"] = CP.as_builder().to_bytes()
 
+    if atm_settings.insight_angle_image(CP):
+      params_dict.setdefault(atm_settings.ANGLE_MODE_PARAM, CP.steerControlType == car.CarParams.SteerControlType.angle)
     if CP.openpilotLongitudinalControl:
       params_dict["AlphaLongitudinalEnabled"] = True
 

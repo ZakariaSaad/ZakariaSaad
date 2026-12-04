@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import json
+from pathlib import Path
 
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import CAR_LIST_JSON_OUT
@@ -115,6 +116,22 @@ def _migrate_model_bundle_slots(_params):
       raise RuntimeError('Could not persist model-slot migration marker')
   except Exception as e:
     cloudlog.exception(f"Error migrating model bundle slots: {e}")
+
+
+def migrate_honda_angle_settings(params):
+  """Carry saved donor choices forward before manager clears unregistered legacy keys."""
+  for old, new in (("HondaClarityAngleMode", "HondaMepsAngleMode"),
+                   ("NrdrLatAngleRateLimit", "HondaEpsAngleRateLimit"),
+                   ("NrdrMinSteerSpeed", "HondaMinSteerSpeed")):
+    try:
+      if params.get(new) is not None:
+        continue
+      raw = Path(params.get_param_path(old)).read_bytes()
+      value = params.cpp2python(new, raw) if raw else None
+      if value is not None:
+        params.put(new, value, block=True)
+    except (OSError, TypeError, ValueError):
+      continue
 
 
 def run_migration(_params):

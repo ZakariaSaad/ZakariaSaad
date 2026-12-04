@@ -27,6 +27,8 @@ from openpilot.nrdr.features.radar import radar_point_status
 from openpilot.nrdr.features.longitudinal.bosch_a.learning_params import attach as attach_bosch_learning_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.driver_override import apply_firmware_driver_threshold
+from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps import atm_settings
+from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.atm_fault_text import FaultTextPublisher
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.selection import prepare_drive_config
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.transport import configure_firmware_transport
 
@@ -73,6 +75,7 @@ class Car:
   CP: car.CarParams
   CP_SP: structs.CarParamsSP
   CP_SP_capnp: custom.CarParamsSP
+  atm_fault_text: FaultTextPublisher | None = None
 
   def __init__(self, CI=None, RI=None) -> None:
     self.can_sock = messaging.sub_sock('can', timeout=20)
@@ -131,6 +134,9 @@ class Car:
     # no-op for the normal setup_interfaces path and precedes both CP records.
     self.firmware_config = prepare_drive_config(self.params, self.CP, self.CP_SP)
     configure_firmware_transport(self.CI, self.firmware_config)
+    self.atm_fault_text = FaultTextPublisher() if atm_settings.tuning_available(self.CP) else None
+    if self.CI.CC is not None and atm_settings.selected(self.CP):
+      self.CI.CC.modified_eps_settings = atm_settings.ModifiedEpsPreferences(self.params)
 
     # The donor actuator's learner owns its own persistence file, independently
     # of the existing HondaGasFactorParams/HondaWindFactorParams writers.
@@ -205,6 +211,8 @@ class Car:
 
     # Update carState from CAN
     CS, CS_SP = self.CI.update(can_list)
+    if self.atm_fault_text is not None:
+      self.atm_fault_text.update(self.CI.CS.eps_cal_status)
     apply_firmware_driver_threshold(CS, self.firmware_config)
     if self.firmware_config is not None and self.CI.CS.out is not CS:
       # Honda normally stores this exact CS object; keep actuator consumers

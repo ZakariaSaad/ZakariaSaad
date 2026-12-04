@@ -144,3 +144,45 @@ def test_mici_developer_renders_new_descriptions_and_guarded_eps_entry(gui):
     assert any(getattr(item, 'text', '') == 'Insight EPS controller' for item in page._scroller.items)
     draw(page)
     confirm.assert_not_called()
+
+
+@pytest.mark.parametrize("surface", ["mici", "large"])
+def test_angle_mode_shown_on_angle_image_and_latched_until_next_start(gui, monkeypatch, surface):
+  from opendbc.car import structs
+  from opendbc.car.honda.values import CAR, HondaFlags
+  from openpilot.selfdrive.ui.ui_state import ui_state
+  from openpilot.selfdrive.ui.sunnypilot.mici.layouts.insight_eps import InsightEpsLayout
+  from openpilot.selfdrive.ui.sunnypilot.layouts.settings.steering import SteeringLayout
+
+  app, params = gui
+  cp = structs.CarParams.new_message(brand="honda", carFingerprint=CAR.HONDA_INSIGHT, steerControlType="angle",
+                                     flags=int(HondaFlags.MEPS_ANGLE_MODE),
+                                     carFw=[{"ecu": "eps", "fwVersion": b"39990+TXM+A040\x00\x00"}])
+  monkeypatch.setattr(ui_state, "CP", cp)
+  monkeypatch.setattr(ui_state, "is_offroad", lambda: False)
+  from pathlib import Path
+  Path(params.get_param_path("HondaEpsAngleRateLimit")).write_bytes(b"not a number")
+  page = InsightEpsLayout() if surface == "mici" else SteeringLayout()
+  app.push_widget(page)
+  draw(page)
+  assert page._angle_mode.is_visible
+  assert all(row.is_visible for row in page._angle_settings)
+  actions = page._angle_settings if surface == "mici" else [row.action_item for row in page._angle_settings]
+  assert [row.enabled for row in actions] == [True, True, False]
+  page._set_angle_mode(False)
+  assert params.get("HondaMepsAngleMode") is False
+  assert params.get("OnroadCycleRequested") is None
+  assert cp.steerControlType == "angle" and cp.flags & HondaFlags.MEPS_ANGLE_MODE
+
+  cp.steerControlType, cp.flags = "torque", 0
+  assert page._angle_mode.is_visible
+  assert all(not row.is_visible for row in page._angle_settings)
+  page._set_angle_mode(True)
+  assert params.get("HondaMepsAngleMode") is True
+
+  for fw in (b"39990-TXM,A040", b"39990-TXM-A040"):
+    cp.carFw[0].fwVersion = fw
+    assert not page._angle_mode.is_visible
+  cp.carFw[0].fwVersion = b"39990+TXM+A040"
+  cp.carFingerprint = CAR.HONDA_ACCORD
+  assert not page._angle_mode.is_visible

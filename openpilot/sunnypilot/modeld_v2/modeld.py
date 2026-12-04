@@ -65,6 +65,8 @@ from openpilot.selfdrive.navigation.candidate_identity import MODEL_ID
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.selection import drive_config_for_model
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.timing import prediction_delay
+from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.atm_settings import selected as insight_atm_selected
+from openpilot.selfdrive.controls.lib import honda_angle_timing
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 60
@@ -403,7 +405,8 @@ class ModelState(ModelStateBase):
 
   def get_action_from_model(self, model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
                             lat_action_t: float, long_action_t: float, v_ego: float,
-                            blendful: Callable[[float], float] | None = None, *, turn_signal_active: bool = False) -> log.ModelDataV2.Action:
+                            blendful: Callable[[float], float] | None = None, *, turn_signal_active: bool = False,
+                            atm_angle_mode: bool = False) -> log.ModelDataV2.Action:
     if 'action' not in model_output:
       plan = model_output['plan'][0]
       desired_accel = get_accel_from_plan(plan[:, Plan.VELOCITY][:, 0], plan[:, Plan.ACCELERATION][:, 0], self.constants.T_IDXS,
@@ -423,9 +426,10 @@ class ModelState(ModelStateBase):
     stop = v_ego < 0.3 and desired_accel < 0.1
     desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, self.LONG_SMOOTH_SECONDS)
 
-    if self.generation is not None and self.generation >= 10: # smooth curvature for post FOF models
+    if atm_angle_mode or (self.generation is not None and self.generation >= 10):
       if v_ego > (0.3 if turn_signal_active else self.MIN_LAT_CONTROL_SPEED):
-        desired_curvature = smooth_value(desired_curvature, prev_action.desiredCurvature, self.LAT_SMOOTH_SECONDS)
+        smoothing = honda_angle_timing.LAT_SMOOTH_SECONDS if atm_angle_mode else self.LAT_SMOOTH_SECONDS
+        desired_curvature = smooth_value(desired_curvature, prev_action.desiredCurvature, smoothing)
       else:
         desired_curvature = prev_action.desiredCurvature
 
@@ -441,12 +445,13 @@ class NavigationModelState(ModelState):
     self.LAT_SMOOTH_SECONDS = 0.0
     self.LONG_SMOOTH_SECONDS = 0.3
 
-  def get_action_from_model(self, model_output, prev_action, lat_action_t, long_action_t, v_ego, blendful=None, *, turn_signal_active=False):
+  def get_action_from_model(self, model_output, prev_action, lat_action_t, long_action_t, v_ego, blendful=None, *,
+                            turn_signal_active=False, atm_angle_mode=False):
     from openpilot.selfdrive.modeld.modeld import get_action_from_model
     if 'action' not in model_output:
       raise NavigationModelDisabled('The reviewed navigation checkpoint requires its native action head')
     return get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego, blendful,
-                                 turn_signal_active=turn_signal_active)
+                                 turn_signal_active=turn_signal_active, atm_angle_mode=atm_angle_mode)
 
 
 def load_navigation_model(params, cam_w, cam_h, permit):
@@ -636,6 +641,8 @@ def main(demo=False):
     CP = messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
   cloudlog.info("modeld got CarParams: %s", CP.brand)
   firmware_config = None if demo else drive_config_for_model(params, CP)
+  atm_angle_mode = insight_atm_selected(CP)
+  atm_lookahead = honda_angle_timing.manual_lookahead(params) if atm_angle_mode else None
 
   # TODO Move smooth seconds to action function
   long_delay = CP.longitudinalActuatorDelay + model.LONG_SMOOTH_SECONDS
@@ -738,6 +745,11 @@ def main(demo=False):
     frame_delay = DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
     action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
     lat_action_t = lat_delay + frame_delay + action_delay
+    if atm_angle_mode:
+      timed_head = ('action_t' in model.numpy_inputs and
+                    ('action' in model.vision_output_slices or any('action' in slices for slices in model._policy_slices_list)))
+      model.lat_delay, lat_action_t = honda_angle_timing.model_times(sm["lateralDelay"].lateralDelay, frame_delay, action_delay, atm_lookahead, timed_head)
+      lat_delay = model.lat_delay
     long_action_t = long_delay + frame_delay + action_delay
 
     inputs:dict[str, np.ndarray] = {
@@ -811,12 +823,12 @@ def main(demo=False):
       posenet_send = messaging.new_message('cameraOdometry')
       mdv2sp_send = messaging.new_message('modelDataV2SP')
 
-      if not native_bigv2 and not sm['carControl'].latActive:
+      if (atm_angle_mode or not native_bigv2) and not sm['carControl'].latActive:
         prev_action.desiredCurvature = sm['controlsState'].curvature
       blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
       action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
                                            partial(blendful.update, model_output, v_ego, blendful_active, enabled=blendful_enabled),
-                                           turn_signal_active=fresh_turn_signal_active(sm))
+                                           turn_signal_active=fresh_turn_signal_active(sm), atm_angle_mode=atm_angle_mode)
       prev_action = action
       if native_bigv2:
         publish_bigv2_model(modelv2_send, model_output, action, publish_state,

@@ -11,6 +11,7 @@ from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.locationd.calibrationd import MIN_SPEED_FILTER
 from openpilot.common.hardware import HARDWARE
 
+from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps import atm_fault_text, atm_settings
 from openpilot.sunnypilot.selfdrive.selfdrived.events_base import EventsBase, Priority, ET, Alert, \
   NoEntryAlert, SoftDisableAlert, UserSoftDisableAlert, ImmediateDisableAlert, EngagementAlert, NormalPermanentAlert, \
   StartupAlert, AlertCallbackType, wrong_car_mode_alert
@@ -59,6 +60,14 @@ def soft_disable_alert(alert_text_2: str) -> AlertCallbackType:
       return ImmediateDisableAlert(alert_text_2)
     return SoftDisableAlert(alert_text_2)
   return func
+
+def steer_temp_soft_disable_alert(CP, CS, sm, metric, soft_disable_time, personality) -> Alert:
+  reason = atm_fault_text.read_fault_text() if atm_settings.tuning_available(CP) else ""
+  return soft_disable_alert(reason or "Steering Assist Temporarily Unavailable")(CP, CS, sm, metric, soft_disable_time, personality)
+
+def steer_temp_no_entry_alert(CP, CS, sm, metric, soft_disable_time, personality) -> Alert:
+  reason = atm_fault_text.read_fault_text() if atm_settings.tuning_available(CP) else ""
+  return NoEntryAlert(reason or "Steering Temporarily Unavailable")
 
 def user_soft_disable_alert(alert_text_2: str) -> AlertCallbackType:
   def func(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
@@ -585,8 +594,8 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 
   EventName.steerTempUnavailable: {
-    ET.SOFT_DISABLE: soft_disable_alert("Steering Assist Temporarily Unavailable"),
-    ET.NO_ENTRY: NoEntryAlert("Steering Temporarily Unavailable"),
+    ET.SOFT_DISABLE: steer_temp_soft_disable_alert,
+    ET.NO_ENTRY: steer_temp_no_entry_alert,
   },
 
   EventName.steerTimeLimit: {

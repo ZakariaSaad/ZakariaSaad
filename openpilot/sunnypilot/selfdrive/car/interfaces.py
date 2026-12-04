@@ -12,6 +12,7 @@ from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.controls.lib.nnlc.helpers import get_nn_model_path
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.helpers import set_speed_limit_assist_availability
+from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps import atm_settings
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.selection import prepare_drive_config
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.transport import configure_firmware_transport
 
@@ -72,7 +73,7 @@ def _cleanup_unsupported_params(CP: structs.CarParams, CP_SP: structs.CarParamsS
     params.put_bool("LateralJerkTorqueController", False, block=True)
     params.put_bool("NeuralNetworkLateralControl", False, block=True)
 
-  if CP.steerControlType == structs.CarParams.SteerControlType.angle:
+  if CP.steerControlType == structs.CarParams.SteerControlType.angle and not firmware_mode:
     cloudlog.warning("SteerControlType is angle, cleaning up params")
     params.remove("NeuralNetworkLateralControl")
     params.remove("EnforceTorqueControl")
@@ -103,9 +104,12 @@ def setup_interfaces(CI: CarInterfaceBase, params: Params | None = None) -> None
   enforce_torque = _enforce_torque_lateral_control(CI.CP, params)
   nnlc_enabled = _initialize_neural_network_lateral_control(CI.CP, CI.CP_SP, params)
   _initialize_intelligent_cruise_button_management(CI.CP, CI.CP_SP, params)
-  if firmware_config is None:
+  # An ATM image uses its stock torque tune with Angle Mode off. Keep the owner's
+  # ordinary torque preferences for a later drive with a torque image installed.
+  atm_image = atm_settings.insight_angle_image(CI.CP)
+  if firmware_config is None and not atm_image:
     _initialize_torque_lateral_control(CI, CI.CP, enforce_torque, nnlc_enabled)
-  _cleanup_unsupported_params(CI.CP, CI.CP_SP, params, firmware_mode=firmware_config is not None)
+  _cleanup_unsupported_params(CI.CP, CI.CP_SP, params, firmware_mode=firmware_config is not None or atm_image)
 
   try:
     STATSLOGSP.raw('sunnypilot.car_params', CI.CP.to_dict())
@@ -152,4 +156,5 @@ def initialize_params(params) -> list[dict[str, Any]]:
   # the donor's fresh-Honda default without writing a Honda choice on other cars.
   if values["HondaLiveLearningGas"] is None:
     values["HondaLiveLearningGas"] = True
+  values[atm_settings.ANGLE_MODE_PARAM] = atm_settings.requested(params)
   return [{k: value} for k, value in values.items()]

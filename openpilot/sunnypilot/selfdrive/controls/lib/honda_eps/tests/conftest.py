@@ -19,12 +19,12 @@ def params(tmp_path, monkeypatch):
 
 @pytest.fixture
 def car_factory():
-  def make_car(candidate=CAR.HONDA_INSIGHT, versions=(b'39990-TXM,A040',), native_sp=True):
+  def make_car(candidate=CAR.HONDA_INSIGHT, versions=(b'39990-TXM,A040',), native_sp=True, alpha_long=False):
     fingerprint = gen_empty_fingerprint()
     firmware = [structs.CarParams.CarFw(ecu=structs.CarParams.Ecu.eps, address=0x18da30f1,
                                       fwVersion=version, brand='honda') for version in versions]
-    CP = CarInterface.get_params(candidate, fingerprint, firmware, False, False, False)
-    CP_SP = CarInterface.get_params_sp(CP, candidate, fingerprint, firmware, False, False, False)
+    CP = CarInterface.get_params(candidate, fingerprint, firmware, alpha_long, False, False)
+    CP_SP = CarInterface.get_params_sp(CP, candidate, fingerprint, firmware, alpha_long, False, False)
     CP.carFw = [{'ecu': 'eps', 'address': fw.address, 'fwVersion': fw.fwVersion, 'brand': 'honda'} for fw in firmware]
     return CP, convert_to_capnp(CP_SP) if native_sp else CP_SP
   return make_car

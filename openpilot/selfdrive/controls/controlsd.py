@@ -11,9 +11,11 @@ from openpilot.common.realtime import config_realtime_process, DT_CTRL, Priority
 from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
+from opendbc.car.honda.values import insight_atm_image
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
+from openpilot.selfdrive.controls.lib import honda_angle_timing
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
 from openpilot.selfdrive.controls.lib.latcontrol_curvature import LatControlCurvature
@@ -27,6 +29,7 @@ from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.latcontrol_fw import LatControlFirmware
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.geometry import curvature_from_angle
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.timing import prediction_delay
+from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.atm_settings import selected as insight_atm_selected
 
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
@@ -62,6 +65,8 @@ class Controls(ControlsExt):
 
     self.LoC = LongControl(self.CP, self.CP_SP)
     self.VM = VehicleModel(self.CP)
+    self.insight_atm_image = insight_atm_image(self.CP.carFingerprint, self.CP.carFw)
+    self.lat_smooth_seconds = honda_angle_timing.LAT_SMOOTH_SECONDS if insight_atm_selected(self.CP) else LAT_SMOOTH_SECONDS
     # Select the latched custom law before constructing any ordinary torque/NNLC
     # controller. Inactive ordinary settings and model files cannot block it.
     firmware_lac = ControlsExt.initialize_firmware_lateral_control(self, self.CI, DT_CTRL)
@@ -132,6 +137,8 @@ class Controls(ControlsExt):
 
     CC.latActive = _lat_active and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
                    (not standstill or self.CP.steerAtStandstill)
+    if self.insight_atm_image and not self.sm.alive['modelV2']:
+      CC.latActive = False
     CC.longActive = CC.enabled and not any(e.overrideLongitudinal for e in self.sm['onroadEvents']) and \
                     (self.CP.openpilotLongitudinalControl or not self.CP_SP.pcmCruiseSpeed)
 
@@ -175,7 +182,7 @@ class Controls(ControlsExt):
       bool(CS.leftBlinker or CS.rightBlinker))
 
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
-    lat_delay = self.sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
+    lat_delay = self.sm["lateralDelay"].lateralDelay + self.lat_smooth_seconds
     if isinstance(self.LaC, LatControlFirmware):
       lat_delay = prediction_delay(CS.vEgo) + LAT_SMOOTH_SECONDS
 

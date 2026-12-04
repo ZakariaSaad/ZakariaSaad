@@ -19,6 +19,7 @@ from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import BlinkerPauseLateral
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque as LatControlTorqueV0
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.selection import get_drive_config
+from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.atm_settings import insight_angle_image
 
 
 class ControlsExt(ModelStateBase):
@@ -50,6 +51,9 @@ class ControlsExt(ModelStateBase):
     return None
 
   def initialize_lateral_control(self, lac, CI, dt):
+    # The angle image uses its angle loop when selected and stock PID when opted out.
+    if insight_angle_image(self.CP):
+      return lac
     enforce_torque_control = self.params.get_bool("EnforceTorqueControl")
     torque_versions = self.params.get("TorqueControlTune")
     if not enforce_torque_control:

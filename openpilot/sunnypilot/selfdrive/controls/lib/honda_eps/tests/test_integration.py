@@ -12,6 +12,7 @@ import pytest
 from openpilot.cereal import custom, log, messaging
 from opendbc.car.honda.interface import CarInterface
 from opendbc.car.structs import car
+from opendbc.sunnypilot.car.interfaces import setup_interfaces
 from openpilot.common.basedir import BASEDIR
 from openpilot.selfdrive.controls.controlsd import Controls
 from openpilot.sunnypilot.selfdrive.controls.lib.latcontrol_torque_v0 import LatControlTorque
@@ -40,15 +41,14 @@ def native_controls(params, car_factory, monkeypatch):
   queue_dir.mkdir()
   controls_created = []
 
-  def make_controls(enabled=True, geometry='mvl', response=None, **cp_fields):
-    CP, CP_SP = car_factory()
-    for field, value in cp_fields.items():
-      setattr(CP, field, value)
+  def make_controls(enabled=True, geometry='mvl', response=None, alpha_long=False):
+    CP, CP_SP = car_factory(native_sp=False, alpha_long=alpha_long)
+    setup_interfaces(CarInterface, CP, CP_SP)
     if enabled:
       authorize(params, geometry, response)
     prepare_drive_config(params, CP, CP_SP)
     params.put('CarParams', CP.to_bytes(), block=True)
-    params.put('CarParamsSP', CP_SP.to_bytes(), block=True)
+    params.put('CarParamsSP', convert_to_capnp(CP_SP).to_bytes(), block=True)
     controls = Controls()
     controls_created.append(controls)
     return controls
@@ -180,7 +180,7 @@ def seed_control_state(controls):
 
 @pytest.mark.parametrize('geometry', ['mvl', 'james'])
 def test_native_controlsd_update_and_log_publish(native_controls, geometry):
-  controls = native_controls(geometry=geometry, openpilotLongitudinalControl=True)
+  controls = native_controls(geometry=geometry, alpha_long=True)
   seed_control_state(controls)
   receiver = messaging.sub_sock('controlsState', timeout=1000)
   for _ in range(40):
@@ -256,7 +256,7 @@ def test_model_calculation_threshold_does_not_disengage_eps(native_controls, spe
 
 @pytest.mark.parametrize('geometry', ['mvl', 'james'])
 def test_native_controlsd_override_cuts_request_and_retains_recovery_history(native_controls, geometry):
-  controls = native_controls(geometry=geometry, openpilotLongitudinalControl=True)
+  controls = native_controls(geometry=geometry, alpha_long=True)
   seed_control_state(controls)
   for _ in range(200):
     controls.state_control()
