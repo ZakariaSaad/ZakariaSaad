@@ -7,9 +7,14 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, create_button_events, structs, DT_CTRL
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.honda.hondacan import CanBus
+from opendbc.car.honda.eps_cal_status import EpsCalStatus
+from opendbc.car.honda.meps.linear_angle import LinearAngle
+from opendbc.car.honda.meps.yaw_rate import YawRateCalibration
+from opendbc.car.honda.modified_eps import (ANGLE_OVERRIDE_END_TORQUE, ANGLE_OVERRIDE_START_TORQUE,
+                                             SteeringPressedHysteresis, angle_mode_threshold)
 from openpilot.common.params import Params
 from opendbc.car.honda.values import CAR, DBC, STEER_THRESHOLD, HondaFlags, CruiseButtons, CruiseSettings, \
-                                                 GearShifter, CarControllerParams
+                                                 GearShifter, CarControllerParams, insight_atm_image
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.honda.hud_objects import HudObjectTracker
 from opendbc.car.honda.steer_threshold_learner import HondaSteerThresholdLearner
@@ -47,6 +52,12 @@ class CarState(CarStateBase, CarStateExt):
     else:
       self.steer_status_msg = "STEER_STATUS"
 
+    self.eps_cal_status = EpsCalStatus(CP)
+    self.linear_angle = LinearAngle(self.eps_cal_status.enabled, required=True)
+    self.published_angle_deg = 0.0
+    self.steering_pressed_hysteresis = SteeringPressedHysteresis()
+    self.atm_image = insight_atm_image(CP.carFingerprint, CP.carFw)
+    self.atm_yaw = YawRateCalibration(0.243, 512.0, 0.16) if self.eps_cal_status.enabled else None
     self.steer_control_active = False  # whether EPS is reacting to steering messages
 
     self.steer_status_values = defaultdict(lambda: "UNKNOWN", can_define.dv["STEER_STATUS"]["STEER_STATUS"])
@@ -222,6 +233,13 @@ class CarState(CarStateBase, CarStateExt):
 
     ret.steeringAngleDeg = cp.vl["STEERING_SENSORS"]["STEER_ANGLE"]
     ret.steeringRateDeg = cp.vl["STEERING_SENSORS"]["STEER_ANGLE_RATE"]
+    self.published_angle_deg = ret.steeringAngleDeg
+    if self.eps_cal_status.update(cp):
+      ret.steerFaultTemporary = True
+    if self.linear_angle.update(cp, self.eps_cal_status.build_id):
+      ret.steerFaultTemporary = True
+    if self.linear_angle.latched:
+      ret.steeringAngleDeg = self.linear_angle.angle_deg
 
     ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_stalk(
       250, cp.vl["SCM_FEEDBACK"]["LEFT_BLINKER"], cp.vl["SCM_FEEDBACK"]["RIGHT_BLINKER"])
@@ -237,8 +255,16 @@ class CarState(CarStateBase, CarStateExt):
     ret.gasPressed = cp.vl["POWERTRAIN_DATA"]["PEDAL_GAS"] > 1e-5
 
     ret.steeringTorque = cp.vl[self.steer_status_msg]["STEER_TORQUE_SENSOR"]
-    self.steer_threshold_learner.update(ret.steeringTorque, self._steer_base_threshold, self.steer_control_active, time.monotonic())
-    ret.steeringPressed = abs(ret.steeringTorque) > self.steer_threshold_learner.effective_threshold(self._steer_base_threshold)
+    if self.eps_cal_status.enabled:
+      start = angle_mode_threshold(ANGLE_OVERRIDE_START_TORQUE, self.published_angle_deg)
+      end = angle_mode_threshold(ANGLE_OVERRIDE_END_TORQUE, self.published_angle_deg)
+      ret.steeringPressed = self.steering_pressed_hysteresis.update(ret.steeringTorque, start, end)
+      ret.yawRate = -self.atm_yaw.update(cp.vl["KINEMATICS"]["YAW_RATE"], ret.standstill) * CV.DEG_TO_RAD
+    elif self.atm_image:
+      ret.steeringPressed = abs(ret.steeringTorque) > self._steer_base_threshold
+    else:
+      self.steer_threshold_learner.update(ret.steeringTorque, self._steer_base_threshold, self.steer_control_active, time.monotonic())
+      ret.steeringPressed = abs(ret.steeringTorque) > self.steer_threshold_learner.effective_threshold(self._steer_base_threshold)
 
     if self.CP.flags & HondaFlags.BOSCH:
       # The PCM always manages its own cruise control state, but doesn't publish it
@@ -415,6 +441,8 @@ class CarState(CarStateBase, CarStateExt):
     if CP.carFingerprint == CAR.ACURA_RLX_HYBRID:
       # the bridged stock camera LKAS_HUD must stay alive on the powertrain bus
       pt_messages.append(("LKAS_HUD", 10))
+    if self.eps_cal_status.enabled:
+      pt_messages += [("EPS_CAL_STATUS", math.nan), ("EPS_LINEAR_ANGLE", math.nan)]
     cam_messages = []
     if self.CP.flags & HondaFlags.BOSCH_CANFD:
       # Radar-alive and relay-open detection for the deferred radar disable (see carcontroller).

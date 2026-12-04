@@ -134,6 +134,14 @@ def create_acc_commands(packer, CAN, enabled, active, accel, gas, stopping_count
   return commands
 
 
+def create_atm_steering_control(packer, CAN, target, marker):
+  # The v3 ECU interprets DRIVE or STANDBY only with the stock torque-request bit clear.
+  values = {"STEER_TORQUE": target, "STEER_TORQUE_REQUEST": 0,
+            "STEER_CONTROL_ARM": (marker >> 2) & 3, "STEER_CONTROL_ARM_B6": (marker >> 6) & 1,
+            "DRIVER_OVERRIDE": (marker >> 1) & 1, "ANGLE_STANDBY": marker & 1}
+  return packer.make_can_msg("STEERING_CONTROL", CAN.lkas, values)
+
+
 def create_steering_control(packer, CAN, apply_torque, lkas_active, tja_control):
   values = {
     "STEER_TORQUE": apply_torque if lkas_active else 0,

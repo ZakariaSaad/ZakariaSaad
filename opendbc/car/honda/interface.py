@@ -4,7 +4,8 @@ from opendbc.car import get_safety_config, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu, clear_all_dtcs, clear_ecu_dtcs
 from opendbc.car.honda.hondacan import CanBus
-from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, HONDA_BOSCH, HONDA_BOSCH_CANFD, HONDA_BOSCH_RADARLESS
+from opendbc.car.honda.values import (CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, HONDA_BOSCH, HONDA_BOSCH_CANFD,
+                                      HONDA_BOSCH_RADARLESS, has_insight_atm_marker, insight_atm_image)
 from opendbc.car.honda.carcontroller import CarController
 from opendbc.car.honda.carstate import CarState
 from opendbc.car.honda.radar_interface import RadarInterface
@@ -112,10 +113,11 @@ class CarInterface(CarInterfaceBase):
         ret.longitudinalTuning.kiBP = [0.]
         ret.longitudinalTuning.kiV = [0.3]
 
-    # Disable control if EPS mod detected
-    for fw in car_fw:
-      if fw.ecu == "eps" and b"," in fw.fwVersion:
-        ret.dashcamOnly = True
+    # Admit an ATM-marked Insight only when every non-logging EPS observation identifies its supported image.
+    if has_insight_atm_marker(candidate, car_fw):
+      ret.dashcamOnly |= not insight_atm_image(candidate, car_fw)
+    elif any(fw.ecu == "eps" and b"," in fw.fwVersion for fw in car_fw):
+      ret.dashcamOnly = True
 
     if candidate == CAR.HONDA_CIVIC:
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
@@ -196,6 +198,13 @@ class CarInterface(CarInterfaceBase):
 
     elif candidate == CAR.HONDA_RIDGELINE:
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
+
+    elif insight_atm_image(candidate, car_fw):
+      # The ATM image runs Honda's stock PID torque transport with the angle setting off.
+      pid = ret.lateralTuning.init("pid")
+      pid.kpBP, pid.kiBP = [0.], [0.]
+      pid.kpV, pid.kiV = [0.6], [0.18]
+      pid.kf = 0.00006
 
     elif candidate in (CAR.HONDA_INSIGHT, CAR.HONDA_NBOX_2G):
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
@@ -296,10 +305,9 @@ class CarInterface(CarInterfaceBase):
                      car_fw: list[structs.CarParams.CarFw], alpha_long: bool, is_release_sp: bool, docs: bool) -> structs.CarParamsSP:
     CAN = CanBus(stock_cp, fingerprint)
 
-    for fw in car_fw:
-      if fw.ecu == "eps" and b"," in fw.fwVersion:
-        ret.flags |= HondaFlagsSP.EPS_MODIFIED.value
-        stock_cp.dashcamOnly = False
+    if not has_insight_atm_marker(candidate, car_fw) and any(fw.ecu == "eps" and b"," in fw.fwVersion for fw in car_fw):
+      ret.flags |= HondaFlagsSP.EPS_MODIFIED.value
+      stock_cp.dashcamOnly = False
 
     if bool(stock_cp.flags & HondaFlags.NIDEC) and bool(stock_cp.flags & HondaFlags.HYBRID):
       ret.flags |= HondaFlagsSP.NIDEC_HYBRID.value

@@ -15,6 +15,7 @@ from opendbc.car.can_definitions import CanRecvCallable, CanSendCallable
 from opendbc.car.chrysler.values import ChryslerFlags
 from opendbc.car.ford.values import FordFlags
 from opendbc.car.gm.values import GMFlags
+from opendbc.car.honda.honda_meps_angle_mode import ANGLE_MODE_PARAM, apply_angle_mode
 from opendbc.car.honda.values import HONDA_BOSCH_A, HondaFlags, HondaSafetyFlags
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.car.subaru.values import SubaruFlags
@@ -185,6 +186,7 @@ def _initialize_stop_and_go(CP: structs.CarParams, CP_SP: structs.CarParamsSP, p
 
 def _initialize_honda(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
   if CP.brand == 'honda':
+    apply_angle_mode(CP, int(params_dict.get(ANGLE_MODE_PARAM, 1)) == 1)
     honda_stock_long = int(params_dict.get("HondaEnforceStockLongitudinal", 0)) == 1
 
     # Equivalent to NRDR's typed interface_config startup snapshot. The host

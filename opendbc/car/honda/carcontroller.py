@@ -11,6 +11,11 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.can import CANPacker
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, DT_CTRL, rate_limit, make_tester_present_msg, structs
 from opendbc.car.honda import hondacan
+from opendbc.car.honda.angle_profiles import angle_profile
+from opendbc.car.honda.honda_meps_angle_mode import ENGAGE_FADE_S, AngleModeSender, angle_mode
+from opendbc.car.honda.meps.protocol import V3_DRIVE, V3_STANDBY
+from opendbc.car.honda.modified_eps import below_min_steer_speed, current_settings
+from opendbc.car.honda.values import insight_atm_image
 from opendbc.car.honda.bosch_longitudinal import BoschLongitudinal, bosch_a_harness, qualified as bosch_long_qualified, star7_params
 from opendbc.car.honda.values import CAR, HONDA_BOSCH, CruiseButtons, HondaFlags, CarControllerParams, CruiseSettings
 from opendbc.car.interfaces import CarControllerBase
@@ -300,6 +305,10 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.lkas_hud_key = None
     self.lkas_state_change_frames = 0
     self.tja_control = bool(CP.flags & HondaFlags.BOSCH_TJA_CONTROL)
+    self.atm_image = insight_atm_image(CP.carFingerprint, CP.carFw)
+    self.angle_sender = AngleModeSender(angle_profile(CP)) if angle_mode(CP) else None
+    self.modified_eps_settings = None
+    self.apply_angle_raw = 0
     self.param_writer = HondaParamWriter()
 
     self.braking = False
@@ -489,7 +498,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     # nothing is seeded per car. The MDX 3G's brake-steer fault bound (MDX_BRAKE_STEER_LIMIT) is a safety
     # limit, not a plant model, and stays.
     self.lat_model = HondaLateralModel(CP.lateralTuning.torque.latAccelFactor if CP.lateralTuning.which() == 'torque' else 0.0,
-                                       Params().get)
+                                       Params().get) if not self.atm_image else None
 
     self.latFactors = {
       "05": 1.0 if (Params().get("HondaLatAccelFactor05Params") is None) else Params().get("HondaLatAccelFactor05Params"),
@@ -505,6 +514,57 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       "55": 1.0 if (Params().get("HondaLatAccelFactor55Params") is None) else Params().get("HondaLatAccelFactor55Params"),
       "60": 1.0 if (Params().get("HondaLatAccelFactor60Params") is None) else Params().get("HondaLatAccelFactor60Params")
     }
+
+  def _mvl_steering(self, CC, CS):
+    actuators = CC.actuators
+    # *** add the plant model's feedforward correction, then bound the wire ***
+    # self.last_torque is what actually went to the EPS last tick (wire limits + MDX brake clip
+    # applied); the model regresses measured lateral accel on it to identify the car's gain.
+    # steeringAngleDeg / steeringRateDeg share the wire's sign (a positive actuators.torque turns the angle
+    # positive); the response-shape learner regresses on them
+    steer_torque = self.lat_model.update(actuators.torque, self.last_torque, CC.latActive, CS.steer_control_active,
+                                         CS.out.steeringPressed, CS.out.vEgo, actuators.curvature, CC.currentCurvature,
+                                         CS.out.steeringAngleDeg, CS.out.steeringRateDeg)
+    # ISO 11270 lateral jerk / lateral accel, applied in lateral-accel space through the identified speed
+    # gain (see lateral_model.limit). This replaces the fixed STEER_DELTA torque rate, which was the same
+    # jerk target evaluated with one linear gain for every speed: at town speeds it held the wheel's
+    # return to center to a fraction of the ISO rate, on the highway it allowed more than the ISO rate.
+    # The result is the wire: the request (effective torque) mapped through the inverse of the EPS's learned
+    # response shape, bounded where the EPS stops answering.
+    limited_torque = self.lat_model.limit(steer_torque, self.last_torque, CS.out.vEgo)
+    # MDX brake steer limit: 233 counts is an EPS fault boundary while the brake is commanded, so it
+    # clips the rate-limited output on the same tick the brake command goes non-zero (a wire above 233
+    # for even the rate limiter's descent is not acceptable). Only while the brake is actually
+    # commanded: the coast half (gas command zero) pinned the wire at 233/433 through most coasting
+    # low-speed turns in route 0000010e. Held for MDX_BRAKE_STEER_LIMIT_HOLD after the brake command
+    # returns to zero, so the flickering low-speed brake command does not toggle the wire 433 <-> 233
+    # (the buzz-then-let-go felt in hard low-speed turns); the rate limiter slews the release.
+    if self.CP.carFingerprint == CAR.ACURA_MDX_3G:
+      if self.apply_brake_last > 0:
+        self.brake_steer_limit_frames = MDX_BRAKE_STEER_LIMIT_HOLD
+      elif self.brake_steer_limit_frames > 0:
+        self.brake_steer_limit_frames -= 1
+    brake_steer_limit = float(MDX_BRAKE_STEER_LIMIT / self.params.STEER_MAX) if self.brake_steer_limit_frames > 0 else 1.0
+    # the bound in force on the wire: the brake clip or the learned dead band (plus its probe band), whichever
+    # is lower; steer_maxed below reports against it
+    self.steer_limit = min(brake_steer_limit, self.lat_model.wire_limit)
+    limited_torque = float(np.clip(limited_torque, -self.steer_limit, self.steer_limit))
+    self.last_torque = limited_torque if CS.steer_control_active else 0.0
+
+    # steer torque is converted back to CAN reference (positive when steering right)
+    apply_torque = int(np.clip(-limited_torque, -1.0, 1.0) * self.params.STEER_MAX)
+    if self.eps_mod_lookup is not None:
+      apply_torque = EpsModCarController.get_apply_torque(self, limited_torque)
+
+    speed_val = np.clip(round(CS.out.vEgo * CV.MS_TO_MPH / 5.0) * 5, 5, 60)
+    currentLatSpeed = f"{speed_val:02d}"
+    if currentLatSpeed in self.latFactors and not CS.out.steeringPressed and CS.steer_control_active:
+      if abs(limited_torque) > 0.9 and self.latFactors[currentLatSpeed] > abs(CS.out.steeringAngleDeg):
+        self.latFactors[currentLatSpeed] /= 1.001
+      if abs(limited_torque) < 0.9 and self.latFactors[currentLatSpeed] < abs(CS.out.steeringAngleDeg):
+        self.latFactors[currentLatSpeed] *= 1.001
+
+    return steer_torque, apply_torque
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update(self, self.CP, CC, CC_SP)
@@ -622,40 +682,6 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     if CS.out.gasPressed or not CC.longActive:
       self.nidec_pid.reset()
 
-    # *** add the plant model's feedforward correction, then bound the wire ***
-    # self.last_torque is what actually went to the EPS last tick (wire limits + MDX brake clip
-    # applied); the model regresses measured lateral accel on it to identify the car's gain.
-    # steeringAngleDeg / steeringRateDeg share the wire's sign (a positive actuators.torque turns the angle
-    # positive); the response-shape learner regresses on them
-    steer_torque = self.lat_model.update(actuators.torque, self.last_torque, CC.latActive, CS.steer_control_active,
-                                         CS.out.steeringPressed, CS.out.vEgo, actuators.curvature, CC.currentCurvature,
-                                         CS.out.steeringAngleDeg, CS.out.steeringRateDeg)
-    # ISO 11270 lateral jerk / lateral accel, applied in lateral-accel space through the identified speed
-    # gain (see lateral_model.limit). This replaces the fixed STEER_DELTA torque rate, which was the same
-    # jerk target evaluated with one linear gain for every speed: at town speeds it held the wheel's
-    # return to center to a fraction of the ISO rate, on the highway it allowed more than the ISO rate.
-    # The result is the wire: the request (effective torque) mapped through the inverse of the EPS's learned
-    # response shape, bounded where the EPS stops answering.
-    limited_torque = self.lat_model.limit(steer_torque, self.last_torque, CS.out.vEgo)
-    # MDX brake steer limit: 233 counts is an EPS fault boundary while the brake is commanded, so it
-    # clips the rate-limited output on the same tick the brake command goes non-zero (a wire above 233
-    # for even the rate limiter's descent is not acceptable). Only while the brake is actually
-    # commanded: the coast half (gas command zero) pinned the wire at 233/433 through most coasting
-    # low-speed turns in route 0000010e. Held for MDX_BRAKE_STEER_LIMIT_HOLD after the brake command
-    # returns to zero, so the flickering low-speed brake command does not toggle the wire 433 <-> 233
-    # (the buzz-then-let-go felt in hard low-speed turns); the rate limiter slews the release.
-    if self.CP.carFingerprint == CAR.ACURA_MDX_3G:
-      if self.apply_brake_last > 0:
-        self.brake_steer_limit_frames = MDX_BRAKE_STEER_LIMIT_HOLD
-      elif self.brake_steer_limit_frames > 0:
-        self.brake_steer_limit_frames -= 1
-    brake_steer_limit = float(MDX_BRAKE_STEER_LIMIT / self.params.STEER_MAX) if self.brake_steer_limit_frames > 0 else 1.0
-    # the bound in force on the wire: the brake clip or the learned dead band (plus its probe band), whichever
-    # is lower; steer_maxed below reports against it
-    self.steer_limit = min(brake_steer_limit, self.lat_model.wire_limit)
-    limited_torque = float(np.clip(limited_torque, -self.steer_limit, self.steer_limit))
-    self.last_torque = limited_torque if CS.steer_control_active else 0.0
-
     # *** apply brake hysteresis ***
     pre_limit_brake, self.braking, self.brake_steady = actuator_hysteresis(brake, self.braking, self.brake_steady)
 
@@ -666,19 +692,6 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     alert_fcw, alert_steer_required = process_hud_alert(hud_control.visualAlert)
 
     # **** process the car messages ****
-
-    # steer torque is converted back to CAN reference (positive when steering right)
-    apply_torque = int(np.clip(-limited_torque, -1.0, 1.0) * self.params.STEER_MAX)
-    if self.eps_mod_lookup is not None:
-      apply_torque = EpsModCarController.get_apply_torque(self, limited_torque)
-
-    speed_val = np.clip(round(CS.out.vEgo * CV.MS_TO_MPH / 5.0) * 5, 5, 60)
-    currentLatSpeed = f"{speed_val:02d}"
-    if currentLatSpeed in self.latFactors and not CS.out.steeringPressed and CS.steer_control_active:
-      if abs(limited_torque) > 0.9 and self.latFactors[currentLatSpeed] > abs(CS.out.steeringAngleDeg):
-        self.latFactors[currentLatSpeed] /= 1.001
-      if abs(limited_torque) < 0.9 and self.latFactors[currentLatSpeed] < abs(CS.out.steeringAngleDeg):
-        self.latFactors[currentLatSpeed] *= 1.001
 
     # Send CAN commands
     can_sends = []
@@ -762,7 +775,26 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         can_sends.append((addr, dat, self.CAN.camera))
 
     # Send steering command.
-    can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, CC.latActive, self.tja_control))
+    if self.angle_sender is not None:
+      settings = current_settings(self.modified_eps_settings)
+      lkas_active = CC.latActive and not below_min_steer_speed(CS.out.vEgo, settings.min_steer_speed_mph)
+      ready = CS.eps_cal_status.angle_ready and CS.linear_angle.steer_ok
+      self.apply_angle_raw, sent = self.angle_sender.update(
+        lkas_active, actuators.steeringAngleDeg, CS.out.steeringAngleDeg, CS.out.vEgo, ready,
+        CS.out.steeringRateDeg, ENGAGE_FADE_S, rate_limit_deg_s=settings.angle_rate_limit_deg_s)
+      can_sends.append(hondacan.create_atm_steering_control(self.packer, self.CAN, self.apply_angle_raw, V3_DRIVE if sent else V3_STANDBY))
+      CS.eps_cal_status.note_angle_request(sent)
+      apply_torque = 0
+    else:
+      if self.atm_image:
+        # With Angle Mode off the ATM image uses the donor's stock torque rate and 3840-count lookup.
+        self.last_torque = rate_limit(actuators.torque, self.last_torque, -self.params.STEER_DELTA_DOWN * DT_CTRL,
+                                     self.params.STEER_DELTA_UP * DT_CTRL)
+        lookup = (-self.params.STEER_MAX, 0, self.params.STEER_MAX)
+        apply_torque = int(np.interp(-self.last_torque * self.params.STEER_MAX, lookup, lookup))
+      else:
+        steer_torque, apply_torque = self._mvl_steering(CC, CS)
+      can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, CC.latActive, self.tja_control))
 
     wind_brake_ms2 = np.interp(CS.out.vEgo, [0.0, 13.4, 22.4, 31.3, 40.2], [0.000, 0.049, 0.136, 0.267, 0.441]) # in m/s2 units
 
@@ -1452,35 +1484,42 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
                                                                        self.last_button_frame, self.CAN))
 
     new_actuators = actuators.as_builder()
-    # request plus only the limiting that actually happened (brake clip, rate limiter, steer_control_active, and
-    # the part of the wire the EPS does not answer to), in effective torque, NOT the raw wire torque: controlsd
-    # freezes the torque controller's integrator whenever this differs from the request by >0.01, and torqued
-    # fits latAccelFactor to it (see lateral_model.py, "Reporting"). The effective wire torque is
-    # actuatorsOutput.torque + actuatorsOutput.brake; the raw wire is on the CAN. steer_torque is the model
-    # output before the brake clip, so the clip is reported (route 00000114 09:22:58: 4.3 s of wire at 232
-    # reported as unlimited). With the request at the unit clip and the wire at the bound in force (the EPS
-    # ceiling, the MDX brake limit, or STEER_MAX) the request is reported as-is: that is saturation, and
-    # reporting it as limiting kept controlsd's steer_limited_by_safety set, which stops the steerSaturated
-    # ("turn exceeds steering limit") alert from ever counting on a car with a learned response shape.
-    new_actuators.torque = self.lat_model.reported_torque(actuators.torque, steer_torque, self.last_torque, self.steer_limit)
-    # actuatorsOutput gas/brake/speed: lateral model gain at this speed (m/s^2 per unit torque), feedforward
-    # correction actually added this tick, and the start of the wire band the EPS no longer answers to
-    # (normalized, 0.4-1.0) plus 2.0 while identification ran this tick (was long-channel telemetry)
-    steer_gas = float(self.lat_model.gain_now)
-    steer_brake = float(self.lat_model.applied_correction)
-    steer_speed = float(self.lat_model.ceiling) + (2.0 if self.lat_model.learning else 0.0)
-    if self.CP.flags & HondaFlags.BOSCH:
-      new_actuators.speed = steer_speed
-      new_actuators.accel = self.accel
-      new_actuators.gas = steer_gas
-      new_actuators.brake = steer_brake
+    if self.atm_image:
+      new_actuators.torque = self.last_torque
       new_actuators.torqueOutputCan = apply_torque
+      new_actuators.accel = self.accel
+      if self.angle_sender is not None:
+        new_actuators.steeringAngleDeg = self.angle_sender.out_angle
     else:
-      new_actuators.speed = steer_speed
-      new_actuators.accel = float(self.accel)
-      new_actuators.gas = steer_gas
-      new_actuators.brake = steer_brake
-      new_actuators.torqueOutputCan = float(self.speed_factors["low"])
+      # request plus only the limiting that actually happened (brake clip, rate limiter, steer_control_active, and
+      # the part of the wire the EPS does not answer to), in effective torque, NOT the raw wire torque: controlsd
+      # freezes the torque controller's integrator whenever this differs from the request by >0.01, and torqued
+      # fits latAccelFactor to it (see lateral_model.py, "Reporting"). The effective wire torque is
+      # actuatorsOutput.torque + actuatorsOutput.brake; the raw wire is on the CAN. steer_torque is the model
+      # output before the brake clip, so the clip is reported (route 00000114 09:22:58: 4.3 s of wire at 232
+      # reported as unlimited). With the request at the unit clip and the wire at the bound in force (the EPS
+      # ceiling, the MDX brake limit, or STEER_MAX) the request is reported as-is: that is saturation, and
+      # reporting it as limiting kept controlsd's steer_limited_by_safety set, which stops the steerSaturated
+      # ("turn exceeds steering limit") alert from ever counting on a car with a learned response shape.
+      new_actuators.torque = self.lat_model.reported_torque(actuators.torque, steer_torque, self.last_torque, self.steer_limit)
+      # actuatorsOutput gas/brake/speed: lateral model gain at this speed (m/s^2 per unit torque), feedforward
+      # correction actually added this tick, and the start of the wire band the EPS no longer answers to
+      # (normalized, 0.4-1.0) plus 2.0 while identification ran this tick (was long-channel telemetry)
+      steer_gas = float(self.lat_model.gain_now)
+      steer_brake = float(self.lat_model.applied_correction)
+      steer_speed = float(self.lat_model.ceiling) + (2.0 if self.lat_model.learning else 0.0)
+      if self.CP.flags & HondaFlags.BOSCH:
+        new_actuators.speed = steer_speed
+        new_actuators.accel = self.accel
+        new_actuators.gas = steer_gas
+        new_actuators.brake = steer_brake
+        new_actuators.torqueOutputCan = apply_torque
+      else:
+        new_actuators.speed = steer_speed
+        new_actuators.accel = float(self.accel)
+        new_actuators.gas = steer_gas
+        new_actuators.brake = steer_brake
+        new_actuators.torqueOutputCan = float(self.speed_factors["low"])
 
     if self.bosch_longitudinal is not None and self.bosch_learning_params is not None:
       self.bosch_learning_params.persist(self.frame)
@@ -1514,7 +1553,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
           learned_values[NIDEC_SPEED_ALPHA_KEYS[band]] = self.speed_alphas[band]
         self.param_writer.put_many(learned_values)
 
-    if self.frame % 6000 == 3000:
+    if not self.atm_image and self.frame % 6000 == 3000:
       self.param_writer.put_many(self.lat_model.learned_values())
 
     if self.frame % 12000 == 30 and (self.CP.flags & HondaFlags.NIDEC):

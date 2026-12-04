@@ -11,6 +11,21 @@ VisualAlert = structs.CarControl.HUDControl.VisualAlert
 GearShifter = structs.CarState.GearShifter
 
 
+ATM_EPS_VERSION = b"39990+TXM+A040\x00\x00"
+
+
+def has_insight_atm_marker(candidate, car_fw) -> bool:
+  return candidate == CAR.HONDA_INSIGHT and any(fw.ecu == "eps" and not fw.logging and b"+" in fw.fwVersion for fw in car_fw)
+
+
+def insight_atm_image(candidate, car_fw) -> bool:
+  """Admission uses every non-logging EPS observation, including its diagnostic address and exact padding."""
+  if candidate != CAR.HONDA_INSIGHT:
+    return False
+  eps = [fw for fw in car_fw if fw.ecu == "eps" and not fw.logging]
+  return bool(eps) and all(fw.address == 0x18DA30F1 and fw.subAddress == 0 and fw.fwVersion == ATM_EPS_VERSION for fw in eps)
+
+
 class CarControllerParams:
   # Allow small margin below -3.5 m/s^2 from ISO 15622:2018 since we
   # perform the closed loop control, and might need some
@@ -47,7 +62,7 @@ class CarControllerParams:
       self.STEER_MAX = 433
     elif CP.carFingerprint in (CAR.HONDA_CRV, CAR.HONDA_CRV_EU, CAR.HONDA_CRV_SA, CAR.ACURA_RDX):
       self.STEER_MAX = 1000
-    elif CP.carFingerprint == CAR.ACURA_ILX:
+    elif CP.carFingerprint == CAR.ACURA_ILX or insight_atm_image(CP.carFingerprint, getattr(CP, "carFw", ())):
       self.STEER_MAX = 3840
     elif CP.carFingerprint in (CAR.ACURA_RDX_3G, CAR.ACURA_RDX_3G_MMR):
       self.STEER_MAX = 4096
@@ -83,6 +98,7 @@ class HondaSafetyFlags(IntFlag):
   # RLX: a bridge panda relays the stock camera's LKAS_HUD from the steer bus onto the powertrain bus
   RLX_STEER_BRIDGE = 64
   NO_ENGINE_DATA_MSG = 128
+  MEPS_ANGLE = 4096
 
 
 class HondaFlags(IntFlag):
@@ -106,6 +122,7 @@ class HondaFlags(IntFlag):
   HAS_BSM = 1024  # blind spot monitoring
   HYBRID = 2048
   BOSCH_TJA_CONTROL = 4096
+  MEPS_ANGLE_MODE = 1 << 24  # Insight ATM startup selection
   LKAS_MINSPEED_CUTOFF = 8192
   HYBRID_ALT_BRAKEHOLD = 16384  # Some Nidec Hybrids use a different brakehold
   MVL_LONGITUDINAL = 131072  # Donor startup command law; not a Panda safety flag.
