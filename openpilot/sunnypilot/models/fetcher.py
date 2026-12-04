@@ -10,6 +10,7 @@ import requests
 from requests.exceptions import (SSLError, RequestException, HTTPError)
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
+from openpilot.sunnypilot.models.chestnut_catalog import chestnut_catalog
 from openpilot.sunnypilot.models.helpers import is_bundle_version_compatible
 from openpilot.cereal import custom
 
@@ -71,6 +72,10 @@ class ModelParser:
   def parse_models(json_data: dict) -> list[custom.ModelManagerSP.ModelBundle]:
     found_bundles = [ModelParser._parse_bundle(bundle) for bundle in json_data.get("bundles", [])]
     return [bundle for bundle in found_bundles if is_bundle_version_compatible(bundle.to_dict())]
+
+  @classmethod
+  def parse_catalog(cls, params: Params, source: str, json_data: dict) -> list[custom.ModelManagerSP.ModelBundle]:
+    return cls.parse_models(chestnut_catalog(params, json_data) if source == "chestnut" else json_data)
 
 
 class ModelCache:
@@ -154,7 +159,7 @@ class ModelFetcher:
       response.raise_for_status()
 
       json_data = response.json()
-      parsed = self.model_parser.parse_models(json_data)
+      parsed = self.model_parser.parse_catalog(self.params, source, json_data)
       if parsed:
         self.model_caches[source].set(json_data)
         cloudlog.debug(f"Successfully updated models cache for {source}")
@@ -190,7 +195,7 @@ class ModelFetcher:
       # manifest still mismatches, the URL is authoritative and the cache is trusted
       if self._cache_matches_source(source, cached_data) or source in self._refetched:
         try:
-          parsed = self.model_parser.parse_models(cached_data)
+          parsed = self.model_parser.parse_catalog(self.params, source, cached_data)
         except Exception:
           cloudlog.warning(f"Failed to parse cached models for {source}; refetching", exc_info=True)
         else:
@@ -213,7 +218,7 @@ class ModelFetcher:
 
     cloudlog.warning("Failed to fetch fresh data. Using expired cache as fallback")
     try:
-      return self.model_parser.parse_models(cached_data)
+      return self.model_parser.parse_catalog(self.params, source, cached_data)
     except Exception:
       return []
 
@@ -228,7 +233,7 @@ def get_cached_bundles(params: Params, source: str) -> list[custom.ModelManagerS
   if not cached_data:
     return []
   try:
-    return ModelParser.parse_models(cached_data)
+    return ModelParser.parse_catalog(params, source, cached_data)
   except Exception as e:
     cloudlog.warning(f"Failed to parse cached models for source {source}: {e}")
     return []

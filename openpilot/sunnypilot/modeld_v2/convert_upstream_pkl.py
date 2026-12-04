@@ -109,18 +109,10 @@ def _elf(image: bytes, rodata: int) -> bytes:
   return b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HHIQQQIHHHHHH", 1, 0xe0, 1, 0, 0, offset, 0, 64, 0, 0, 64, 4, 3) + data + b"".join(headers)
 
 
-def convert(jit, kwargs: dict, frame: dict, target) -> tuple[dict, memoryview]:
+def decode_dispatches(commands: bytes, patched: dict) -> list:
+  """Read the program, kernarg range, workgroup and grid for every dispatch in a captured AMD queue."""
   import tinygrad.runtime.autogen.am.pm4_nv as pm4
   import tinygrad.runtime.autogen.amd_gpu as amd_gpu
-  from tinygrad.dtype import dtypes
-  from tinygrad.engine.jit import _prepare_jit_inputs
-  from tinygrad.helpers import unwrap
-  from tinygrad.uop.ops import Ops
-  submit = jit.captured._linear.src[0].without_after
-  kernels, topo = submit.arg.aux.kernels, list(jit.captured._linear.toposort(enter_calls=True))
-  allocs = {str(name): u for u in topo if u.op is Ops.ALLOC and (name := getattr(u, "tag", None) or u.arg.name) is not None}
-  (commands, patched), kernargs = _patched(allocs["cmdbuf_compute_0"], topo), allocs["kernargs_compute_0"]
-  argument_words, pokes = _patched(kernargs, topo)[1], _input_pokes(submit, kernargs)
   sh = {name: getattr(amd_gpu, f"reg{name}") + amd_gpu.GC_BASE__INST0_SEG0 - pm4.PACKET3_SET_SH_REG_START
         for name in ("COMPUTE_PGM_LO", "COMPUTE_USER_DATA_0", "COMPUTE_NUM_THREAD_X")} if hasattr(amd_gpu, "regCOMPUTE_PGM_LO") else \
        {"COMPUTE_PGM_LO": 0x20c, "COMPUTE_USER_DATA_0": 0x240, "COMPUTE_NUM_THREAD_X": 0x207}
@@ -139,6 +131,20 @@ def convert(jit, kwargs: dict, frame: dict, target) -> tuple[dict, memoryview]:
       local = [registers[sh["COMPUTE_NUM_THREAD_X"] + i] for i in range(3)]
       dispatches.append((registers[sh["COMPUTE_PGM_LO"]], registers[sh["COMPUTE_USER_DATA_0"]], local, body[:3]))
     offset += 4 + 4 * count
+  return dispatches
+
+
+def convert(jit, kwargs: dict, frame: dict, target) -> tuple[dict, memoryview]:
+  from tinygrad.dtype import dtypes
+  from tinygrad.engine.jit import _prepare_jit_inputs
+  from tinygrad.helpers import unwrap
+  from tinygrad.uop.ops import Ops
+  submit = jit.captured._linear.src[0].without_after
+  kernels, topo = submit.arg.aux.kernels, list(jit.captured._linear.toposort(enter_calls=True))
+  allocs = {str(name): u for u in topo if u.op is Ops.ALLOC and (name := getattr(u, "tag", None) or u.arg.name) is not None}
+  (commands, patched), kernargs = _patched(allocs["cmdbuf_compute_0"], topo), allocs["kernargs_compute_0"]
+  argument_words, pokes = _patched(kernargs, topo)[1], _input_pokes(submit, kernargs)
+  dispatches = decode_dispatches(commands, patched)
   assert len(dispatches) == len(kernels), f"decoded {len(dispatches)} dispatches, the JIT has {len(kernels)} kernels"
 
   sink = tempfile.TemporaryFile(dir=".")

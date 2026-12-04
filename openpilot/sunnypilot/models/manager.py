@@ -26,6 +26,7 @@ from openpilot.sunnypilot.models.fetcher import ModelFetcher
 from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, get_active_bundle, get_selected_bundle,
                                                   resolve_bundle_by_ref, validate_active_bundles, verify_file)
 from openpilot.sunnypilot.models.selection import complete_ordinary_selection, process_pending_selection, report_download_state
+from openpilot.sunnypilot.models.upstream_chestnut import prepare_upstream_model
 
 # (connect, read) seconds. read is per-request inactivity, not a total cap
 DOWNLOAD_TIMEOUT = (30, 30)
@@ -280,6 +281,7 @@ class ModelManagerSP:
       self._set_progress(artifact, status.downloading, 0)
       await self._download_file(url, temporary_path, artifact)
       self._set_progress(artifact, status.verifying, 99)
+      prepare_upstream_model(temporary_path, url, expected_hash)
       if not await verify_file(temporary_path, expected_hash):
         raise ValueError(f"Hash validation failed for {filename}")
       if self._download_interrupted():

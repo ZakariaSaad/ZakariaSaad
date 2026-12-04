@@ -469,7 +469,7 @@ class TestModelFetcher(OpenpilotTestCase):
   def test_get_cached_bundles_reads_its_source(self):
     params = manifest_params({"bundles": [manifest_bundle("small", "aaa")]})
     assert [b.ref for b in get_cached_bundles(params, "qcom")] == ["aaa"]
-    assert [b.ref for b in get_cached_bundles(params, "chestnut")] == ["bbb"]
+    assert {b.displayName for b in get_cached_bundles(params, "chestnut")} == {"BIG", "Warthog", "Fairy Tale 2"}
 
   def test_active_json_has_both_urls(self):
     params = mock.MagicMock()
@@ -480,7 +480,7 @@ class TestModelFetcher(OpenpilotTestCase):
     fetcher = ModelFetcher(manifest_params({"bundles": [manifest_bundle("small", "aaa")]}))
     with mock.patch.object(fetcher, "_fetch_and_cache_models", side_effect=AssertionError("cache should be used")):
       assert [bundle.ref for bundle in fetcher.get_bundles_for_source("qcom")] == ["aaa"]
-      assert [bundle.ref for bundle in fetcher.get_bundles_for_source("chestnut")] == ["bbb"]
+      assert {b.displayName for b in fetcher.get_bundles_for_source("chestnut")} == {"BIG", "Warthog", "Fairy Tale 2"}
 
   def test_unusable_cache_is_refetched(self):
     stale = {**manifest_bundle("small", "aaa"), "minimum_selector_version": "16"}  # parses to zero valid bundles

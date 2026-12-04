@@ -8,6 +8,8 @@ import copy
 import json
 from pathlib import Path
 
+from openpilot.sunnypilot.models.chestnut_catalog import chestnut_catalog
+
 from openpilot.selfdrive.navigation.corrected_bigv2 import ARTIFACT_SHA256, DISPLAY_NAME, MODEL_ID
 from openpilot.selfdrive.navigation.candidate_identity import is_retired_bundle, RETIRED_ARTIFACT_SHA256
 from openpilot.selfdrive.navigation.errors import NavigationModelDisabled
@@ -87,7 +89,7 @@ def project_get_param(params, key: str, raw: bytes | None) -> bytes | None:
   if key == 'ModelManager_ModelsCache_Chestnut':
     catalog = _json(raw, {})
     catalog = copy.deepcopy(catalog) if isinstance(catalog, dict) else {}
-    bundles = catalog.get('bundles', [])
+    bundles = chestnut_catalog(params, catalog).get('bundles', [])
     bundles = bundles if isinstance(bundles, list) else []
     catalog['bundles'] = [bundle for bundle in bundles if not _retired(bundle) and
                           not (isinstance(bundle, dict) and bundle.get('ref') == NAV_REF)] + [local_bundle()]
@@ -100,6 +102,8 @@ def _ordinary_source(params, ref):
   for source, key in (('qcom', 'ModelManager_ModelsCache'), ('chestnut', 'ModelManager_ModelsCache_Chestnut')):
     catalog = _json(params.get(key), {})
     if isinstance(catalog, dict):
+      if source == 'chestnut':
+        catalog = chestnut_catalog(params, catalog)
       bundles = catalog.get('bundles', [])
       for bundle in bundles if isinstance(bundles, list) else []:
         if isinstance(bundle, dict) and bundle.get('ref') == ref and not _retired(bundle):

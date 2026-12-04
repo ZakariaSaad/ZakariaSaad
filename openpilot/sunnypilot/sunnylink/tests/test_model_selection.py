@@ -12,14 +12,19 @@ from openpilot.selfdrive.navigation.errors import NavigationModelDisabled
 from openpilot.selfdrive.navigation.tests.test_activation import ParamsStub
 from openpilot.common.params import Params
 from openpilot.sunnypilot.models import selection
+from openpilot.sunnypilot.models.fetcher import ModelFetcher, get_cached_bundles
 from openpilot.sunnypilot.models.navigation_bundle import is_navigation_selected, navigation_bundle
+from openpilot.sunnypilot.models.upstream_chestnut import OPTIONAL_MODELS
 from openpilot.sunnypilot.sunnylink import model_selection as bridge
 
 
 def catalog_bundle(ref, *, big=True):
   return {'index': 1, 'short_name': ref, 'display_name': ref, 'ref': ref,
           'generation': 10, 'environment': 'AMD' if big else 'QCOM', 'runner': 'tinygrad',
-          'minimum_selector_version': 21, 'is_20hz': False, 'models': []}
+          'minimum_selector_version': 21, 'is_20hz': False, 'is_big': big, 'models': []}
+
+
+OPTIONAL_CHESTNUT_NAMES = {'Warthog', 'Fairy Tale 2'}
 
 
 @pytest.fixture
@@ -73,7 +78,7 @@ def test_retired_and_duplicate_navigation_entries_removed_only_from_response(par
   old = catalog_bundle('navigation:big-nav-v2')
   raw = json.dumps({'bundles': [old, bridge.local_bundle(), catalog_bundle('ordinary-big')]}).encode()
   response = json.loads(bridge.project_get_param(params, 'ModelManager_ModelsCache_Chestnut', raw))
-  assert [row['ref'] for row in response['bundles']] == ['ordinary-big', bridge.NAV_REF]
+  assert [row['ref'] for row in response['bundles'] if row['display_name'] not in OPTIONAL_CHESTNUT_NAMES] == ['ordinary-big', bridge.NAV_REF]
   assert json.loads(raw)['bundles'][0] == old
 
 
@@ -212,7 +217,8 @@ def test_actual_rpc_catalog_active_and_schema_status_are_consistent(rpc_device):
   response = rpc.getParams(list(before))
   assert json.loads(rpc_value(response, 'ModelManager_ActiveJson'))['chestnut'] == ''
   catalog = json.loads(rpc_value(response, 'ModelManager_ModelsCache_Chestnut'))
-  assert [item['ref'] for item in catalog['bundles']] == ['ordinary-big', bridge.NAV_REF]
+  assert [item['ref'] for item in catalog['bundles'] if item['display_name'] not in OPTIONAL_CHESTNUT_NAMES] == ['ordinary-big', bridge.NAV_REF]
+  assert sorted(item['display_name'] for item in catalog['bundles'] if item['display_name'] in OPTIONAL_CHESTNUT_NAMES) == sorted(OPTIONAL_CHESTNUT_NAMES)
   assert json.loads(rpc_value(response, 'ModelManager_ActiveBundleChestnut'))['ref'] == 'ordinary-big'
   assert bridge.STATUS_KEY in response and bridge.REVISION_KEY in response
   schema = json.loads(gzip.decompress(base64.b64decode(rpc.getParamsMetadata())))
@@ -220,6 +226,104 @@ def test_actual_rpc_catalog_active_and_schema_status_are_consistent(rpc_device):
   section = next(section for section in panel['sections'] if section['id'] == 'model_selection')
   assert {item['key'] for item in section['items']} == {bridge.STATUS_KEY}
   assert before == {key: p.get(key) for key in before}
+
+
+@pytest.mark.parametrize('model', OPTIONAL_MODELS, ids=lambda model: model.name)
+def test_optional_chestnut_models_use_manager_and_sunnylink(rpc_device, offroad, model):
+  p, rpc = rpc_device.params, rpc_device.rpc
+  fetcher = ModelFetcher(p)
+  assert p.get('ModelManager_ActiveJson')['chestnut'] == ModelFetcher.MODEL_URL_CHESTNUT
+  upstream = {'bundles': [catalog_bundle('future-official-big')]}
+  with patch('openpilot.sunnypilot.models.fetcher.requests.get') as fetch:
+    fetch.return_value.status_code = 200
+    fetch.return_value.json.return_value = copy.deepcopy(upstream)
+    fresh = fetcher.get_bundles_for_source('chestnut')
+    warm = fetcher.get_bundles_for_source('chestnut')
+    fetch.assert_called_once_with(ModelFetcher.MODEL_URL_CHESTNUT, timeout=10)
+  p.put('ModelManager_LastSyncTime_Chestnut', 0, block=True)
+  with patch.object(fetcher, '_fetch_and_cache_models', return_value=None):
+    expired = fetcher.get_bundles_for_source('chestnut')
+  response = rpc.getParams(['ModelManager_ModelsCache_Chestnut'])
+  published = json.loads(rpc_value(response, 'ModelManager_ModelsCache_Chestnut'))['bundles']
+  entry, = [row for row in published if row['display_name'] == model.name]
+  for bundles in (fresh, warm, expired, get_cached_bundles(p, 'chestnut')):
+    assert any(bundle.ref == 'future-official-big' for bundle in bundles)
+    ordinary, = [bundle for bundle in bundles if bundle.displayName == model.name]
+    assert ordinary.ref == entry['ref'] == model.ref
+    assert ordinary.models[0].artifact.downloadUri.sha256 == model.sha256
+  assert p.get('ModelManager_ModelsCache_Chestnut') == upstream
+  assert {bundle.ref for bundle in get_cached_bundles(p, 'qcom')} == {'ordinary-small'}
+
+  previous = {key: p.get(key) for key in selection.SELECTION_KEYS}
+  rpc.saveParams({'ModelManager_DownloadRef': wire(entry['ref'])})
+  request = p.get(selection.REQUEST_KEY)
+  assert (request['source'], request['ref']) == ('chestnut', entry['ref'])
+  assert {key: p.get(key) for key in previous} == previous
+
+
+@pytest.mark.parametrize('model', OPTIONAL_MODELS, ids=lambda model: model.name)
+@pytest.mark.parametrize('identity', ['ref', 'sha256', 'display_name'])
+def test_future_official_chestnut_entry_wins(params, model, identity):
+  official = catalog_bundle(model.source_commit if identity == 'ref' else 'official-ref')
+  official['display_name'] = model.name if identity == 'display_name' else 'Renamed official model'
+  digest = model.sha256 if identity == 'sha256' else '0' * 64
+  official['models'] = [{'type': 'chunked', 'artifact': {'file_name': 'official.pkl',
+                         'download_uri': {'url': 'https://example.test/official.pkl', 'sha256': digest}}}]
+  cache = {'bundles': [catalog_bundle('existing-big'), official]}
+  params.put('ModelManager_ModelsCache_Chestnut', cache)
+  bundles = get_cached_bundles(params, 'chestnut')
+  expected = (OPTIONAL_CHESTNUT_NAMES - {model.name}) | {'existing-big', official['display_name']}
+  assert len(bundles) == len(expected)
+  assert {bundle.displayName for bundle in bundles} == expected
+  projected = json.loads(bridge.project_get_param(params, 'ModelManager_ModelsCache_Chestnut', json.dumps(cache).encode()))['bundles']
+  assert [item for item in projected if item['display_name'] == official['display_name']] == [official]
+  assert len(projected) == len(bundles) + 1  # corrected Bigv2 is projected separately
+
+
+@pytest.mark.parametrize('model', OPTIONAL_MODELS, ids=lambda model: model.name)
+@pytest.mark.parametrize('recompiled', [False, True])
+def test_raw_upstream_pickle_cannot_replace_runnable_model(params, model, recompiled):
+  earlier = {**catalog_bundle('fairy-v1'), 'display_name': 'Fairy Tale Model v1.1 (November 20, 2026)'}
+  rows = [earlier]
+  candidates = [('raw', model.raw_sha256)]
+  if recompiled:
+    candidates.append(('plain', model.sha256))
+  for ref, digest in candidates:
+    row = catalog_bundle(ref)
+    row['models'] = [{'type': 'chunked', 'artifact': {'file_name': ref + '.pkl', 'download_uri': {'url': 'https://example.test/' + ref, 'sha256': digest}}}]
+    rows.append(row)
+  source = {'bundles': rows}
+  params.put('ModelManager_ModelsCache_Chestnut', source)
+  cached = get_cached_bundles(params, 'chestnut')
+  projected = json.loads(bridge.project_get_param(params, 'ModelManager_ModelsCache_Chestnut', json.dumps(source).encode()))['bundles']
+  winner = 'plain' if recompiled else model.ref
+  expected = {earlier['ref'], winner} | {other.ref for other in OPTIONAL_MODELS if other != model}
+  assert {row.ref for row in cached} == expected and len(cached) == len(expected)
+  assert {row['ref'] for row in projected} == expected | {bridge.NAV_REF} and len(projected) == len(expected) + 1
+  assert next(row for row in cached if row.ref == winner).models[0].artifact.downloadUri.sha256 == model.sha256
+
+
+@pytest.mark.parametrize('in_use', ['active', 'pending'])
+def test_catalog_refresh_keeps_selected_or_downloading_pinned_file(params, offroad, in_use):
+  model = next(model for model in OPTIONAL_MODELS if model.name == 'Fairy Tale 2')
+  if in_use == 'active':
+    params.put('ModelManager_ActiveBundleChestnut', {'ref': model.ref})
+  else:
+    bridge.apply_remote_model_settings(params, {'ModelManager_DownloadRef': model.ref})
+  before = copy.deepcopy(params.values)
+  official = {**catalog_bundle('different-official-ref'), 'display_name': 'Fairy Tale Model v2 (December 10, 2026)'}
+  earlier = {**catalog_bundle('earlier-version'), 'display_name': 'Fairy Tale Model v1.1 (November 20, 2026)'}
+  source = {'bundles': [earlier, official]}
+  params.put('ModelManager_ModelsCache_Chestnut', source)
+  cached = get_cached_bundles(params, 'chestnut')
+  pinned, = [row for row in cached if row.ref == model.ref]
+  assert pinned.models[0].artifact.downloadUri.sha256 == model.sha256
+  assert any(row.ref == earlier['ref'] for row in cached)
+  response = json.loads(bridge.project_get_param(params, 'ModelManager_ModelsCache_Chestnut', json.dumps(source).encode()))
+  assert {row.ref for row in cached} == {row['ref'] for row in response['bundles']} - {bridge.NAV_REF}
+  assert official['ref'] not in {row.ref for row in cached}
+  for key in (*selection.SELECTION_KEYS, selection.REQUEST_KEY, 'ModelManager_DownloadRef'):
+    assert params.get(key) == before.get(key)
 
 
 def test_actual_rpc_nav_selection_is_pending_until_shared_admission_completes(rpc_device, offroad):
