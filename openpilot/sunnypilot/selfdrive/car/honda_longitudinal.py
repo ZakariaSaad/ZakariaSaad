@@ -1,30 +1,13 @@
-"""NRDR saved Honda choices adapted to the target's existing settings pages.
-
-Selection identity and Live Learning Gas admission mirror nrdr-development
-622a1479. Saved choices never mutate the running CarParams/controller.
-"""
+"""Honda longitudinal settings shared by the vehicle pages and parked learner reset."""
 from pathlib import Path
 
-from opendbc.car.honda.values import CAR
-from openpilot.nrdr.features.longitudinal.bosch_a.gate import vehicle_supported
-from openpilot.nrdr.features.longitudinal.policy import mvl_longitudinal_enabled, longitudinal_personality
+from opendbc.car.honda.values import CAR, HondaFlags
 
 
 MVL_DESCRIPTION = (
-  "Selects full MVL longitudinal control. MVL owns gas, braking and following distances. " +
-  "Turn off to use NRDR's shared Bosch-A longitudinal implementation with Alpha Long. " +
-  "Speed-limit assistance, curve-speed control and custom cruise-button increments keep their own settings. " +
-  "Change while parked. Applies next drive; no device reboot."
-)
-RADAR_DESCRIPTION = (
-  "EXPERIMENTAL - Decodes the factory radar on supported Honda Bosch-A vehicles with stock longitudinal or openpilot Alpha Long. " +
-  "The reverse-engineered object format has not been road-validated on every supported model, so disable this setting if radar tracks " +
-  "look incorrect. With Alpha Long, these tracks feed openpilot's lead tracking and longitudinal commands; factory Honda AEB/CMBS " +
-  "remains unavailable."
-)
-EXPERIMENTAL_DESCRIPTION = (
-  "Use the driving model for end-to-end longitudinal planning, including stopping for red lights and stop signs. " +
-  "Off uses ACC planning. The set speed remains an upper bound. This is experimental; mistakes should be expected."
+  "Saves the MVL selection for the next drive on supported Hondas. " +
+  "With openpilot longitudinal control, both choices use the same planner and gas and wind learning. " +
+  "Change while parked."
 )
 
 
@@ -77,19 +60,13 @@ def save_live_gas_choice(state, value):
 
 def live_gas_status(CP, params, *, is_offroad):
   selected = params.get_bool("HondaLiveLearningGas")
+  next_drive = "On next drive" if selected else "Off next drive"
   if is_offroad:
-    return "MVL next drive" if selected else "MVL Off next drive"
-  if mvl_longitudinal_enabled(CP):
-    return "MVL active" if selected else "MVL active\nOff next drive"
-  return "MVL next drive" if selected else "MVL inactive"
-
-
-def save_radar_choice(state, value):
-  # This is the donor's saved parser preference, not a running authority change.
-  if type(value) is not bool or getattr(state.CP, "brand", None) != "honda":
-    return False
-  state.params.put_bool("HondaBoschARadar", value, block=True)
-  return True
+    return next_drive
+  active = bool(getattr(CP, "brand", "") == "honda" and getattr(CP, "openpilotLongitudinalControl", False)
+                and CP.flags & HondaFlags.MVL_LONGITUDINAL)
+  current = "On this drive" if active else "Off this drive"
+  return current if active == selected else f"{current}\n{next_drive}"
 
 
 def save_stock_choice(state, value):
@@ -102,19 +79,4 @@ def save_stock_choice(state, value):
   # hand-back, while Nidec uses the normal cycle request.
   if not getattr(state.CP, "alphaLongitudinalAvailable", False):
     state.params.put_bool("OnroadCycleRequested", True)
-  return True
-
-
-def donor_bosch_a_mode(CP):
-  return vehicle_supported(CP) and not mvl_longitudinal_enabled(CP)
-
-
-def personality_value(CP, value):
-  return longitudinal_personality(value, donor_bosch_a_mode(CP))
-
-
-def save_experimental_choice(state, value):
-  if type(value) is not bool or not donor_bosch_a_mode(state.CP):
-    return False
-  state.params.put_bool("ExperimentalMode", value, block=True)
   return True

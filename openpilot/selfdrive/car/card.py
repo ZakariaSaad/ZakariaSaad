@@ -23,8 +23,6 @@ from openpilot.selfdrive.car.cruise import VCruiseHelper
 from openpilot.selfdrive.car.helpers import convert_carControlSP, convert_to_capnp
 
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
-from openpilot.nrdr.features.radar import radar_point_status
-from openpilot.nrdr.features.longitudinal.bosch_a.learning_params import attach as attach_bosch_learning_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.driver_override import apply_firmware_driver_threshold
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps import atm_settings
@@ -138,10 +136,6 @@ class Car:
     if self.CI.CC is not None and atm_settings.selected(self.CP):
       self.CI.CC.modified_eps_settings = atm_settings.ModifiedEpsPreferences(self.params)
 
-    # The donor actuator's learner owns its own persistence file, independently
-    # of the existing HondaGasFactorParams/HondaWindFactorParams writers.
-    attach_bosch_learning_params(self.CI)
-
     self.CP.alternativeExperience = 0
     # mads
     set_alternative_experience(self.CP, self.CP_SP, self.params)
@@ -221,8 +215,6 @@ class Car:
     CS_SP = convert_to_capnp(CS_SP)
 
     # Update radar tracks from CAN
-    if hasattr(self.RI, 'v_ego'):
-      self.RI.v_ego = CS.vEgo
     RD: structs.RadarDataT | None = self.RI.update(can_list)
 
     self.sm.update(0)
@@ -266,17 +258,9 @@ class Car:
 
     tracks_msg = None
     if RD is not None:
-      # Construct the radar event before carStateSP so the companion carries
-      # the exact event timestamp, retaining the donor's publication order.
       tracks_msg = messaging.new_message('radarTracks')
       tracks_msg.valid = not any(RD.errors.to_dict().values())
       tracks_msg.radarTracks = RD
-      statuses = getattr(getattr(self, 'RI', None), 'point_statuses', None)
-      if statuses is not None:
-        self.radar_point_status = (int(tracks_msg.logMonoTime), dict(statuses))
-
-    if getattr(self, 'radar_point_status', None) is not None:
-      radar_point_status.write(CS_SP, *self.radar_point_status)
 
     cs_sp_send = messaging.new_message('carStateSP')
     cs_sp_send.valid = CS.canValid

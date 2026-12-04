@@ -135,6 +135,9 @@ def migrate_honda_angle_settings(params):
 
 
 def run_migration(_params):
+  if _params.get("LongitudinalPersonality") == 3:  # Retired Econ choice maps to Relaxed.
+    _params.put("LongitudinalPersonality", 2, block=True)
+
   # migrate OnroadScreenOffBrightness
   if _params.get("OnroadScreenOffBrightnessMigrated") != ONROAD_BRIGHTNESS_MIGRATION_VERSION:
     try:

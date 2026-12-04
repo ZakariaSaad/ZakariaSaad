@@ -46,6 +46,19 @@ class TestAlerts(OpenpilotTestCase):
         fail_msg = f"{name} @{e} not in EVENTS"
         assert e in EVENTS.keys(), fail_msg
 
+  def test_retired_mode_event_in_historical_logs(self):
+    from openpilot.cereal import custom
+    from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+
+    events = EventsSP()
+    name = custom.OnroadEventSP.EventName.experimentalModeSwitched
+    events.add_from_msg([custom.OnroadEventSP.Event.new_message(name=name, warning=True)])
+    assert not events.contains(ET.WARNING)
+    assert events.create_alerts([ET.WARNING]) == []
+    assert not events.to_msg()[0].warning
+    events.remove(name)
+    assert not events.names
+
   def test_alert_sanity_check(self):
     for event_types in EVENTS.values():
       for event_type, a in event_types.items():

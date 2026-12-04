@@ -70,21 +70,62 @@ def test_mici_rejection_restores_requested_toggle_and_shows_error(gui):
     draw(app.get_active_widget())
 
 
-def test_mici_toggles_preserve_inactive_controls_and_hide_imported_mode(gui, monkeypatch):
+def test_mici_toggles_use_upstream_longitudinal_controls_without_legacy_modes(gui):
   from openpilot.selfdrive.ui.mici.layouts.settings.toggles import TogglesLayoutMici
-  from openpilot.selfdrive.ui.ui_state import ui_state
   app, _ = gui
-  monkeypatch.setattr(ui_state, 'CP', None)
   page = TogglesLayoutMici()
   app.push_widget(page)
   assert not hasattr(page, "_experimental_btn")
-  assert all(key != "DynamicExperimentalControl" for key, _ in page._refresh_toggles)
-  assert not page._experimental_mode.is_visible
-  assert not page._experimental_mode.enabled
-  page._update_toggles()
-  assert page._personality_toggle._options == ['aggressive', 'standard', 'relaxed']
+  assert all(key not in {"ExperimentalMode", "DynamicExperimentalControl"} for key, _ in page._refresh_toggles)
+  assert page._personality_toggle._options == ["aggressive", "standard", "relaxed"]
   assert page._initial_cruise_speed in page._scroller.items
   draw(page)
+
+
+@pytest.mark.parametrize('mici', [True, False])
+def test_legacy_econ_selection_and_replay_display_relaxed(gui, monkeypatch, mici):
+  from openpilot.cereal import log
+  from openpilot.selfdrive.ui.layouts.settings import toggles
+  from openpilot.selfdrive.ui.mici.layouts.settings.toggles import TogglesLayoutMici
+  from openpilot.selfdrive.ui.mici.widgets import button
+  from openpilot.selfdrive.ui.ui_state import ui_state
+
+  app, params = gui
+  monkeypatch.setattr(toggles, "Params", lambda: params)
+  monkeypatch.setattr(button, "Params", lambda: params)
+  params.put('LongitudinalPersonality', 3, block=True)
+  page = TogglesLayoutMici() if mici else toggles.TogglesLayout()
+  app.push_widget(page)
+  if mici:
+    assert page._personality_toggle.get_value() == 'relaxed'
+  else:
+    assert page._long_personality_setting.action_item.get_selected_button() == 2
+
+  class Replay(dict):
+    updated = {'selfdriveState': True}
+
+  monkeypatch.setattr(ui_state, "sm", Replay(selfdriveState=log.SelfdriveState.new_message(personality='econ')))
+  monkeypatch.setattr(ui_state, "personality", 0)
+  monkeypatch.setattr(ui_state, "started", True)
+  page._update_state()
+  assert ui_state.personality == log.LongitudinalPersonality.relaxed
+
+
+def test_honda_longitudinal_settings_show_stock_mvl_and_learner_reset(gui):
+  from openpilot.selfdrive.ui.sunnypilot.layouts.settings.vehicle.brands.honda import HondaSettings
+  from openpilot.selfdrive.ui.sunnypilot.mici.layouts.honda_longitudinal import HondaLongitudinalLayout
+
+  app, _ = gui
+  large = HondaSettings()
+  assert [item.title for item in large.items] == [
+    "Nidec: Enforce Factory Longitudinal Control", "Live Learning Gas - Full MVL Longitudinal", "Reset Live Learning Gas",
+  ]
+  small = HondaLongitudinalLayout()
+  assert [item.get_text() for item in small._scroller.items] == [
+    "Enforce Factory Longitudinal Control", "Live Learning Gas", "reset live gas",
+  ]
+  app.push_widget(small)
+  draw(small)
 
 
 def test_tici_steering_uses_same_guarded_owner_settings(gui):
@@ -100,29 +141,26 @@ def test_tici_steering_uses_same_guarded_owner_settings(gui):
     enable.assert_called_once_with(params, True)
 
 
-def test_tici_toggles_preserve_inactive_controls_and_hide_imported_mode(gui, monkeypatch):
+def test_tici_toggles_use_upstream_longitudinal_controls_without_legacy_modes(gui):
   from openpilot.selfdrive.ui.layouts.settings.toggles import TogglesLayout
-  from openpilot.selfdrive.ui.ui_state import ui_state
   app, _ = gui
-  monkeypatch.setattr(ui_state, 'CP', None)
   page = TogglesLayout()
   app.push_widget(page)
-  assert not page._toggles['ExperimentalMode'].is_visible
+  assert 'ExperimentalMode' not in page._toggles
   assert 'DynamicExperimentalControl' not in page._toggles
-  assert 'InitialCruiseSpeedKph' in page._toggles
-  page._update_toggles()
   assert len(page._long_personality_setting.action_item.buttons) == 3
+  assert 'InitialCruiseSpeedKph' in page._toggles
   draw(page)
 
 
 @pytest.mark.parametrize('layout', ['onroad', 'mici.onroad'])
-def test_camera_choice_keeps_existing_longitudinal_capability_rule(gui, layout):
+def test_camera_choice_uses_longitudinal_capability_without_deprecated_mode_state(gui, layout):
   from opendbc.car import structs
   module = importlib.import_module(f'openpilot.selfdrive.ui.{layout}.augmented_road_view')
   view = SimpleNamespace(available_streams=[module.NARROW_ROAD_CAM, module.WIDE_CAM],
                          stream_type=module.NARROW_ROAD_CAM, switch_stream=Mock())
-  # Restoring a planner selector does not import the donor's camera policy.
-  # Maps/navigation and this ordinary camera selection path remain independent.
+  # The current wire contract has no active experimentalMode setting. Maps and
+  # navigation driving are independent of this ordinary camera selection path.
   cp = structs.CarParams.new_message(openpilotLongitudinalControl=True)
   messages = {'carParams': cp, 'carState': structs.CarState.new_message(vEgo=0.)}
   module.AugmentedRoadView._switch_stream_if_needed(view, messages)

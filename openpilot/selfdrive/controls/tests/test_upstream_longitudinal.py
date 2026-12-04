@@ -14,6 +14,7 @@ from opendbc.car import gen_empty_fingerprint
 from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.values import CAR, HondaFlags
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
+from opendbc.sunnypilot.car.interfaces import setup_interfaces
 from openpilot.cereal import log, messaging
 from openpilot.common.params import Params
 from openpilot.selfdrive.controls.lib.accel_boost import ACCEL_BOOST_MAX, ACCEL_BOOST_PER_OVERRIDE
@@ -67,14 +68,13 @@ def published_bigv2(accel, *, speed=20.):
   return model.modelV2
 
 
-def planner(*, speed=20., openpilot_long=True):
+def planner(*, speed=20., openpilot_long=True, live_gas=True):
   fingerprint = gen_empty_fingerprint()
-  cp = CarInterface.get_params(CAR.HONDA_INSIGHT, fingerprint, [], False, False, False)
-  cp_sp = CarInterface.get_params_sp(cp, CAR.HONDA_INSIGHT, fingerprint, [], False, False, False)
-  cp.openpilotLongitudinalControl = openpilot_long
-  # These regressions exercise the retained baseline/MVL path; NRDR has its own matrix.
-  if openpilot_long:
-    cp.flags |= int(HondaFlags.MVL_LONGITUDINAL)
+  cp = CarInterface.get_params(CAR.HONDA_INSIGHT, fingerprint, [], openpilot_long, False, False)
+  cp_sp = CarInterface.get_params_sp(cp, CAR.HONDA_INSIGHT, fingerprint, [], openpilot_long, False, False)
+  setup_interfaces(CarInterface, cp, cp_sp, [{"HondaLiveLearningGas": live_gas}])
+  assert cp.openpilotLongitudinalControl == openpilot_long
+  assert bool(cp.flags & HondaFlags.MVL_LONGITUDINAL) == (openpilot_long and live_gas)
   return LongitudinalPlanner(cp, cp_sp, init_v=speed)
 
 
@@ -95,6 +95,19 @@ def test_native_bigv2_braking_ignores_obsolete_mode_files(old_mode):
   assert control.mpc.source == LongitudinalPlanSource.e2e
   assert control.output_a_target == pytest.approx(-3.)
   assert not hasattr(control, 'dec')
+
+
+@pytest.mark.parametrize('live_gas', (False, True))
+def test_historical_experimental_mode_does_not_change_model_candidate(live_gas):
+  control = planner(live_gas=live_gas)
+  sm = Messages(published_bigv2(-2.))
+  sm['modelV2'].action.shouldStop = True
+  for experimental in (False, True, False):
+    sm['selfdriveState'].experimentalMode = experimental
+    control.update(sm)
+    assert control.mpc.source == LongitudinalPlanSource.e2e
+    assert control.output_should_stop
+    assert control.output_a_target == pytest.approx(-2.)
 
 
 def test_bigv2_stopping_and_ordinary_fallback_share_planner_interface():

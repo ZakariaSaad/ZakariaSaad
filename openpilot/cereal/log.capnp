@@ -146,7 +146,7 @@ enum LongitudinalPersonality {
   aggressive @0;
   standard @1;
   relaxed @2;
-  econ @3;
+  econ @3;  # Historical log value.
 }
 
 struct InitData {
@@ -823,7 +823,7 @@ struct SelfdriveState {
   alertHudVisual @12 :Car.CarControl.HUDControl.VisualAlert;
 
   # configurable driving settings
-  experimentalMode @10 :Bool;
+  experimentalMode @10 :Bool;  # Historical log field.
   personality @11 :LongitudinalPersonality;
 
   enum AudibleAlert {
@@ -1250,7 +1250,7 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
   allowBrake @39: Bool;
   accelBoost @40 :Float32;
 
-  # Donor MPC lead trajectories. Preserve this branch's accelBoost ordinal.
+  # Historical lead trajectories. Keep their wire ordinals and field names for replay.
   leadTrajectoryX0 @41 :List(Float32);
   leadTrajectoryV0 @42 :List(Float32);
   leadTrajectoryX1 @43 :List(Float32);

@@ -4,12 +4,11 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from openpilot.nrdr.car import live_gas_reset as reset
+from openpilot.sunnypilot.selfdrive.car import live_gas_reset as reset
 
 HONDA = NS(brand="honda", carFingerprint="HONDA_INSIGHT")
 KEEP = {"HondaLiveLearningGas": False, "HondaBrakeFactorParams": 1.3,
-        "CalibrationParams": b"preserved", "HondaSpeedFactorParams": 1.2,
-        "LongPidTuneScaleStandard": 125}
+        "CalibrationParams": b"preserved", "HondaSpeedFactorParams": 1.2}
 
 
 class Parameters(dict):
@@ -40,25 +39,23 @@ def parked(tmp_path):
   params = Parameters(IsOffroad=True, **dict.fromkeys(reset.GAS_KEYS, 1.2), **KEEP)
   meta = tmp_path / "honda_learner_meta.json"
   meta.write_text(json.dumps({"car_fingerprint": "HONDA_INSIGHT"}))
-  bosch = tmp_path / "star7_honda_gas_learner.json"
-  bosch.write_text('{"gas_factor": 1.1, "wind_factor": 0.9}')
   panda = NS(pandaType="redPanda", safetyModel="noOutput", ignitionLine=False,
              ignitionCan=False, controlsAllowed=False)
   sm = Streams(deviceState=NS(started=False), pandaStates=[panda], carParams=HONDA)
-  return params, sm, NS(proc=None), meta, bosch
+  return params, sm, NS(proc=None), meta
 
 
 def consume(parked):
-  params, sm, card, meta, bosch = parked
-  reset.consume_reset(params, sm, card, read_cp=lambda _: HONDA, meta_path=meta, bosch_a_path=bosch)
+  params, sm, card, meta = parked
+  reset.consume_reset(params, sm, card, read_cp=lambda _: HONDA, meta_path=meta)
 
 
 def test_reset_clears_only_donor_gas_wind_state_once(parked):
-  params, _, _, meta, bosch = parked
+  params, _, _, meta = parked
   reset.request_reset(params, HONDA)
-  assert meta.exists() and bosch.exists()
+  assert meta.exists()
   consume(parked)
-  assert not meta.exists() and not bosch.exists()
+  assert not meta.exists()
   assert not set(reset.GAS_KEYS) & params.keys()
   assert {key: params[key] for key in KEEP} == KEEP
   assert params[reset.STATUS] == "Reset complete."
@@ -73,7 +70,7 @@ def test_reset_clears_only_donor_gas_wind_state_once(parked):
 @pytest.mark.parametrize("reason", ["started", "road", "line", "can", "controls", "output", "missing",
                                     "unknown", "stale", "card", "selection", "live_cp", "other_metadata", "unbound"])
 def test_rejected_request_is_not_deferred(parked, reason):
-  params, sm, card, meta, bosch = parked
+  params, sm, card, meta = parked
   reset.request_reset(params, HONDA)
   panda = sm["pandaStates"][0]
   if reason == "started":
@@ -105,17 +102,17 @@ def test_rejected_request_is_not_deferred(parked, reason):
   elif reason == "unbound":
     del params[reset.STATUS]
   consume(parked)
-  assert meta.exists() and bosch.exists()
+  assert meta.exists()
   assert all(params[key] == 1.2 for key in reset.GAS_KEYS)
   assert params[reset.REQUEST] is False
   assert params[reset.STATUS].startswith("Not reset")
 
 
 def test_no_request_no_writes(parked):
-  params, _, _, meta, bosch = parked
+  params, _, _, meta = parked
   before = dict(params)
   consume(parked)
-  assert dict(params) == before and meta.exists() and bosch.exists()
+  assert dict(params) == before and meta.exists()
 
 
 @pytest.mark.parametrize("current", [None, NS(brand="toyota", carFingerprint="TOYOTA_CAMRY"),
@@ -136,7 +133,7 @@ def test_partial_storage_failure_not_reported_success(parked, monkeypatch):
 
 
 def test_ui_reset_unavailable_in_ready_even_when_forced_offroad(parked, monkeypatch):
-  from openpilot.nrdr.ui.settings import live_gas_reset as ui_reset
+  from openpilot.selfdrive.ui.sunnypilot.layouts.settings import live_gas_reset as ui_reset
   params = parked[0]
   ui = NS(params=params, CP=HONDA, ignition=True, is_offroad=lambda: True)
   monkeypatch.setattr(ui_reset, "ui_state", ui)

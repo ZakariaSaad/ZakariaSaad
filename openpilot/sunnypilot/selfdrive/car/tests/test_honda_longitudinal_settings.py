@@ -1,4 +1,4 @@
-"""Native Params/startup and saved-choice regressions for the selective port."""
+"""Honda longitudinal startup and parked settings."""
 from types import SimpleNamespace
 import time
 
@@ -6,9 +6,8 @@ import pytest
 
 from opendbc.car.honda.values import CAR, HondaFlags
 from openpilot.common.params import Params
-from openpilot.nrdr.ui.honda_longitudinal import (
-  donor_bosch_a_mode, live_gas_available, live_gas_status, personality_value,
-  save_experimental_choice, save_live_gas_choice, save_radar_choice, save_stock_choice,
+from openpilot.sunnypilot.selfdrive.car.honda_longitudinal import (
+  live_gas_available, live_gas_status, save_live_gas_choice, save_stock_choice,
 )
 
 
@@ -19,27 +18,12 @@ def params(tmp_path):
 
 def cp(*, mvl=False, long=True, brand="honda", fingerprint=CAR.HONDA_INSIGHT):
   return SimpleNamespace(brand=brand, carFingerprint=fingerprint, openpilotLongitudinalControl=long,
-                         flags=int(HondaFlags.MVL_LONGITUDINAL) if mvl else 0, radarUnavailable=False)
+                         flags=int(HondaFlags.MVL_LONGITUDINAL) if mvl else 0)
 
 
 def state(params, *, parked=True, CP=None):
   return SimpleNamespace(params=params, CP=CP or cp(), CP_SP=SimpleNamespace(),
                          is_offroad=lambda: parked, ignition=True, engaged=not parked)
-
-
-def test_native_defaults_match_donor(params):
-  assert params.get("HondaBoschARadar", return_default=True) is True
-  assert params.get("HondaLiveLearningGas", return_default=True) is None
-  assert params.get("ExperimentalMode", return_default=True) is False
-  assert params.get("HondaStopAccel", return_default=True) == -2.0
-  assert params.get("HondaStoppingDecelRateLong", return_default=True) == 0.3
-  assert params.get("HondaVEgoStopping", return_default=True) == 0.5
-  assert params.get("HondaVEgoStarting", return_default=True) == 0.5
-  assert params.get("NrdrRoenAccelerationLimits", return_default=True) is False
-  assert params.get("NrdrCruiseMismatchCorrection", return_default=True) == 100.0
-  assert params.get("NrdrStandstillGapExtra", return_default=True) == 0.0
-  for personality in ("Aggressive", "Standard", "Relaxed", "Econ"):
-    assert params.get(f"LongPidTuneScale{personality}", return_default=True) == 100
 
 
 @pytest.mark.parametrize("stored", [None, False, True])
@@ -49,7 +33,7 @@ def test_startup_snapshot_preserves_choice_without_writing_before_identification
     params.put_bool("HondaLiveLearningGas", stored, block=True)
   values = {key: value for entry in initialize_params(params) for key, value in entry.items()}
   assert values["HondaLiveLearningGas"] is (True if stored is None else stored)
-  assert values["HondaBoschARadar"] is True
+  assert "HondaBoschARadar" not in values
   assert params.get("HondaLiveLearningGas") is stored
 
 
@@ -82,14 +66,14 @@ def test_parked_ready_stock_cache_can_save_next_drive_without_changing_authority
   assert params.get_bool("OnroadCycleRequested") is True
   assert current.CP.openpilotLongitudinalControl is False
   assert current.CP.flags == 0
-  assert live_gas_status(current.CP, params, is_offroad=True) == "MVL Off next drive"
+  assert live_gas_status(current.CP, params, is_offroad=True) == "Off next drive"
 
 
 def test_saved_off_does_not_clear_active_mvl_flag(params):
   current = state(params, CP=cp(mvl=True))
   assert save_live_gas_choice(current, False)
   assert current.CP.flags == HondaFlags.MVL_LONGITUDINAL
-  assert live_gas_status(current.CP, params, is_offroad=False) == "MVL active\nOff next drive"
+  assert live_gas_status(current.CP, params, is_offroad=False) == "On this drive\nOff next drive"
 
 
 @pytest.mark.parametrize("value", [0, 1, "false", None])
@@ -124,14 +108,6 @@ def test_malformed_physical_selection_is_not_missing(params):
   assert not live_gas_available(cp(), SimpleNamespace(), params)
 
 
-def test_radar_preference_does_not_mutate_live_cp_or_request_restart(params):
-  current = state(params, parked=False)
-  assert save_radar_choice(current, False)
-  assert params.get_bool("HondaBoschARadar") is False
-  assert current.CP.radarUnavailable is False
-  assert params.get("OnroadCycleRequested") is None
-
-
 def test_comma4_stock_choice_uses_existing_bosch_handover_contract(params):
   current = state(params)
   current.CP.alphaLongitudinalAvailable = True
@@ -146,18 +122,3 @@ def test_comma4_stock_choice_rejects_onroad_edits(params):
   params.put_bool("HondaEnforceStockLongitudinal", True, block=True)
   assert not save_stock_choice(state(params, parked=False), False)
   assert params.get_bool("HondaEnforceStockLongitudinal")
-
-
-@pytest.mark.parametrize("current,active", [(cp(), True), (cp(mvl=True), False), (cp(long=False), False),
-                                          (cp(fingerprint=CAR.HONDA_CIVIC), False),
-                                          (cp(brand="toyota", fingerprint="TOYOTA_RAV4"), False)])
-def test_experimental_and_econ_only_in_imported_mode(params, current, active):
-  assert donor_bosch_a_mode(current) is active
-  assert save_experimental_choice(state(params, CP=current), True) is active
-  assert params.get_bool("ExperimentalMode") is active
-  assert personality_value(current, 3) == (3 if active else 2)
-
-
-@pytest.mark.parametrize("value", [None, True, -1, 4, "3"])
-def test_malformed_personality_uses_donor_standard(value):
-  assert personality_value(cp(), value) == 1

@@ -21,7 +21,7 @@ from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware.hw import Paths
 
 from openpilot.sunnypilot.system.params_migration import migrate_honda_angle_settings, run_migration
-from openpilot.nrdr.car.live_gas_reset import consume_reset
+from openpilot.sunnypilot.selfdrive.car.live_gas_reset import consume_reset
 
 
 def manager_init() -> None:

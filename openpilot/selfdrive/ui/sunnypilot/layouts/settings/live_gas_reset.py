@@ -1,5 +1,5 @@
 """Native presentations of the same parked one-shot command used by Sunnylink."""
-from openpilot.nrdr.car.live_gas_reset import REQUEST, STATUS, honda_fingerprint, request_reset
+from openpilot.sunnypilot.selfdrive.car.live_gas_reset import REQUEST, STATUS, honda_fingerprint, request_reset
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.multilang import tr

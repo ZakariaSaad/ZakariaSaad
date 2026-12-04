@@ -4,9 +4,8 @@ import pytest
 
 from openpilot.cereal import custom
 from openpilot.common.params import Params
-from openpilot.nrdr.tests.test_bosch_a_planner_wiring import cp
 from openpilot.selfdrive.car.cruise import V_CRUISE_UNSET
-from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner, LongitudinalPlanSource
+from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanSource
 from openpilot.selfdrive.controls.tests import test_upstream_longitudinal as helpers
 from openpilot.selfdrive.controls.tests.test_predictive_accel_boost import model_message
 
@@ -18,13 +17,11 @@ def scc_vision_off(isolated_params):
   Params().put_bool("SmartCruiseControlVision", False, block=True)
 
 
-@pytest.fixture(params=[True, False], ids=["mvl", "bosch_a_nrdr"])
+@pytest.fixture(params=[True, False], ids=["live_gas_on", "live_gas_off"])
 def curve_drive(request, monkeypatch):
   Params().put_bool("AccelBoostSP", True, block=True)
-  planner = LongitudinalPlanner(cp(mvl=request.param), custom.CarParamsSP.new_message(), init_v=20.)
-  assert planner.use_bosch_a_nrdr == (not request.param)
+  planner = helpers.planner(live_gas=request.param)
   sm = helpers.Messages(model_message(accel=-0.25))
-  sm["selfdriveState"].experimentalMode = True
   sm["selfdriveState"].personality = "standard"
   model = sm["modelV2"]
   model.position.t = [i * 0.25 for i in range(33)]
@@ -111,16 +108,17 @@ def test_scc_vision_owns_curves_for_entire_setting_interval(curve_drive):
   assert not vision.enabled
 
 
-def test_nrdr_acc_only_keeps_model_acceleration_and_stop_out_of_arbitration():
-  planner = LongitudinalPlanner(cp(), custom.CarParamsSP.new_message(), init_v=20.)
-  sm = helpers.Messages(model_message(accel=-2.))
-  sm["modelV2"].orientationRate.z = [0.16] * 33
-  sm["modelV2"].action.shouldStop = True
-  for experimental in (False, True, False):
-    sm["selfdriveState"].experimentalMode = experimental
-    planner.update(sm)
-    assert (planner.mpc.source == LongitudinalPlanSource.e2e) == experimental
-    assert planner.output_should_stop == experimental
+@pytest.mark.parametrize("enabled,active", [(False, False), (True, False), (True, True)])
+def test_scc_target_arbitration_uses_reported_speed(enabled, active):
+  planner = helpers.planner()
+  planner.scc = Mock()
+  planner.scc.vision.enabled = enabled
+  planner.scc.vision.is_active = active
+  planner.scc.vision.output_v_target, planner.scc.vision.output_a_target = 6.0, -1.0
+  planner.scc.map.output_v_target, planner.scc.map.output_a_target = 100.0, 0.0
+  sm = helpers.Messages(model_message())
+  assert planner.update_targets(sm, 20.0, 0.0, 20.0) == (6.0, -1.0)
+  assert planner.source == custom.LongitudinalPlanSP.LongitudinalPlanSource.sccVision
 
 
 def test_mvl_learned_boost_waits_for_curve_offset_to_release():

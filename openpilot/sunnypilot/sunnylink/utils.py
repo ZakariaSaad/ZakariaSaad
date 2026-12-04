@@ -98,6 +98,8 @@ def save_param_from_base64_encoded_string(param_name: str, base64_encoded_data: 
 
   # We convert to string anything that isn't bytes first. We later transform further.
   param_value = _convert_param_to_type(value, param_type)
+  if param_name == "LongitudinalPersonality" and param_value == 3:  # Legacy Econ backup or client.
+    param_value = 2
   params.put(param_name, param_value, block=True)
 
 

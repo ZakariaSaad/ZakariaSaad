@@ -17,7 +17,10 @@ from openpilot.sunnypilot.system.params_migration import _migrate_model_bundle_s
 
 
 class TestRetiredLongitudinalSettings(OpenpilotTestCase):
-  LEGACY_KEYS = ('ExperimentalModeConfirmed', 'DynamicExperimentalControl')
+  LEGACY_KEYS = ('ExperimentalMode', 'ExperimentalModeConfirmed', 'DynamicExperimentalControl', 'HondaBoschARadar',
+                 'LongPidTuneScaleAggressive', 'LongPidTuneScaleStandard', 'LongPidTuneScaleRelaxed', 'LongPidTuneScaleEcon',
+                 'StaticFeedforwardLong', 'HondaStopAccel', 'HondaStoppingDecelRateLong', 'HondaVEgoStopping', 'HondaVEgoStarting',
+                 'NrdrRoenAccelerationLimits', 'NrdrCruiseMismatchCorrection', 'NrdrStandstillGapExtra')
 
   def _seed_previous_install(self, params):
     # An update keeps the old files even though the new native registry no
@@ -25,6 +28,8 @@ class TestRetiredLongitudinalSettings(OpenpilotTestCase):
     for key in self.LEGACY_KEYS:
       Path(params.get_param_path(key)).write_bytes(b'1')
     persistent = {
+      'HondaMepsAngleMode': False,
+      'HondaLiveLearningGas': False,
       'HondaEpsFirmwareEnabled': True,
       'HondaEpsFirmwareVerifiedSha256': 'existing-owner-confirmation',
       'HondaEpsFirmwareGeometry': 'mvl',
@@ -35,9 +40,6 @@ class TestRetiredLongitudinalSettings(OpenpilotTestCase):
       'ModelManager_ActiveBundleChestnut': {'ref': 'existing-ordinary-big'},
       'LongitudinalPersonality': 1,
       'InitialCruiseSpeedKph': 50,
-      # NRDR's manual mode selector is restored only for the imported path;
-      # startup cleanup must preserve the choice, not revive DEC/confirmation.
-      'ExperimentalMode': True,
     }
     for key, value in persistent.items():
       params.put(key, value, block=True)
@@ -76,6 +78,34 @@ class TestRetiredLongitudinalSettings(OpenpilotTestCase):
     for key, value in persistent.items():
       assert params.get(key) == value
 
+  def test_econ_maps_to_relaxed_on_startup_and_backup_restore(self):
+    from openpilot.sunnypilot.sunnylink.backups.manager import BackupManagerSP
+
+    params = Params()
+    params.put('LongitudinalPersonality', 3, block=True)
+    params.clear_all(ParamKeyFlag.CLEAR_ON_MANAGER_START)
+    run_migration(params)
+    assert params.get('LongitudinalPersonality') == 2
+
+    manager = object.__new__(BackupManagerSP)
+    manager.params = params
+    params.put('LongitudinalPersonality', 0, block=True)
+    manager._apply_config({'LongitudinalPersonality': base64.b64encode(b'3').decode()})
+    assert params.get('LongitudinalPersonality') == 2
+
+  def test_sunnylink_ignores_the_retired_radar_key_in_metadata_and_writes(self):
+    import gzip
+    import json
+    from openpilot.sunnypilot.sunnylink.athena import sunnylinkd
+
+    params = Params()
+    key = 'HondaBoschARadar'
+    metadata = json.loads(gzip.decompress(base64.b64decode(sunnylinkd.getParamsMetadata())))
+    assert key not in json.dumps(metadata)
+    assert key not in sunnylinkd.getParams([key])
+    sunnylinkd.saveParams({key: base64.b64encode(b'1').decode()})
+    assert not Path(params.get_param_path(key)).exists()
+
   def test_current_backups_exclude_stale_longitudinal_files(self):
     from openpilot.sunnypilot.sunnylink.backups.manager import BackupManagerSP
 
@@ -85,25 +115,9 @@ class TestRetiredLongitudinalSettings(OpenpilotTestCase):
     manager.params = params
     backup = manager._collect_config_data()
     assert set(self.LEGACY_KEYS).isdisjoint(backup)
-    assert base64.b64decode(backup['ExperimentalMode']) == b'True'
     assert base64.b64decode(backup['HondaEpsFirmwareEnabled']) == b'True'
     assert 'HondaEpsFirmwareVerifiedSha256' not in backup
     assert 'NavigationModelManifest' not in backup
-
-  def test_manual_mode_round_trips_without_restoring_retired_automatic_modes(self):
-    from openpilot.sunnypilot.sunnylink.backups.manager import BackupManagerSP
-
-    params = Params()
-    params.put_bool('ExperimentalMode', True, block=True)
-    manager = object.__new__(BackupManagerSP)
-    manager.params = params
-    manager._apply_config({'ExperimentalMode': base64.b64encode(b'False').decode(),
-                           'DynamicExperimentalControl': base64.b64encode(b'True').decode()})
-    assert params.get('ExperimentalMode') is False
-    params.clear_all(ParamKeyFlag.CLEAR_ON_MANAGER_START)
-    run_migration(params)
-    assert params.get('ExperimentalMode') is False
-    assert not Path(params.get_param_path('DynamicExperimentalControl')).exists()
 
 
 class TestModelBundleSlotMigration(OpenpilotTestCase):

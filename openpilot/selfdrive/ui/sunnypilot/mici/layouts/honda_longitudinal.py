@@ -1,8 +1,8 @@
-"""Comma 4 presentations of the donor's saved Honda longitudinal choices."""
-from openpilot.nrdr.ui.honda_longitudinal import (
-  MVL_DESCRIPTION, RADAR_DESCRIPTION, live_gas_available, live_gas_status, save_live_gas_choice, save_radar_choice, save_stock_choice,
+"""Honda longitudinal settings for comma 4."""
+from openpilot.sunnypilot.selfdrive.car.honda_longitudinal import (
+  MVL_DESCRIPTION, live_gas_available, live_gas_status, save_live_gas_choice, save_stock_choice,
 )
-from openpilot.nrdr.ui.settings.live_gas_reset import mici_reset_button
+from openpilot.selfdrive.ui.sunnypilot.layouts.settings.live_gas_reset import mici_reset_button
 from openpilot.selfdrive.ui.mici.widgets.button import BigToggle
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.multilang import tr
@@ -32,22 +32,6 @@ class LiveGasControl(BigToggle):
     self._refresh()
 
 
-class BoschRadarControl(BigToggle):
-  def __init__(self):
-    super().__init__(tr("Honda Bosch-A Radar"),
-                     initial_state=bool(ui_state.params.get("HondaBoschARadar", return_default=True)),
-                     toggle_callback=self._select, font_size=30, description=tr(RADAR_DESCRIPTION))
-    self.set_enabled(lambda: getattr(ui_state.CP, "brand", None) == "honda")
-
-  def _select(self, value):
-    save_radar_choice(ui_state, value)
-    self.set_checked(bool(ui_state.params.get("HondaBoschARadar", return_default=True)))
-
-  def _update_state(self):
-    super()._update_state()
-    self.set_checked(bool(ui_state.params.get("HondaBoschARadar", return_default=True)))
-
-
 class HondaLongitudinalLayout(NavScroller):
   def __init__(self):
     super().__init__()
@@ -56,7 +40,7 @@ class HondaLongitudinalLayout(NavScroller):
                             toggle_callback=self._set_stock, font_size=30,
                             description=tr("Use factory Honda ACC instead of openpilot gas and brake control. Change while parked."))
     self._stock.set_enabled(lambda: ui_state.is_offroad() and live_gas_available(ui_state.CP, ui_state.CP_SP, ui_state.params))
-    self._scroller.add_widgets([self._stock, LiveGasControl(), mici_reset_button(), BoschRadarControl()])
+    self._scroller.add_widgets([self._stock, LiveGasControl(), mici_reset_button()])
 
   def _set_stock(self, value):
     save_stock_choice(ui_state, value)

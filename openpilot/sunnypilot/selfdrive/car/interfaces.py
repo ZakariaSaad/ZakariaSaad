@@ -95,8 +95,7 @@ def _cleanup_unsupported_params(CP: structs.CarParams, CP_SP: structs.CarParamsS
 def setup_interfaces(CI: CarInterfaceBase, params: Params | None = None) -> None:
   if params is None:
     params = Params()
-  # Match NRDR's Honda-only first-use initialization. The immutable startup
-  # snapshot below already supplied the same True choice before CI creation.
+  # Persist the same first-use default the startup snapshot supplied to the Honda interface.
   if CI.CP.brand == "honda" and params.get("HondaLiveLearningGas") is None:
     params.put_bool("HondaLiveLearningGas", True, block=True)
   firmware_config = prepare_drive_config(params, CI.CP, CI.CP_SP)
@@ -124,7 +123,6 @@ def initialize_params(params) -> list[dict[str, Any]]:
   # honda
   keys.extend([
     "HondaEnforceStockLongitudinal",
-    "HondaBoschARadar",
     "HondaLiveLearningGas",
   ])
 
@@ -153,7 +151,7 @@ def initialize_params(params) -> list[dict[str, Any]]:
 
   values = {k: params.get(k, return_default=True) for k in keys}
   # get_car identifies the vehicle after this snapshot is constructed. Forward
-  # the donor's fresh-Honda default without writing a Honda choice on other cars.
+  # the fresh-Honda default without writing a Honda choice on other cars.
   if values["HondaLiveLearningGas"] is None:
     values["HondaLiveLearningGas"] = True
   values[atm_settings.ANGLE_MODE_PARAM] = atm_settings.requested(params)
