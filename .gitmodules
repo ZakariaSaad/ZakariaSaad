@@ -20,4 +20,4 @@
 [submodule "opendbc_repo"]
 	path = opendbc_repo
 	url = https://github.com/ZakariaSaad/ZakariaSaad.git
-	branch = mvl-sp-steer-ATM-opendbc-no-nrdr
+	branch = mvl-sp-steer-long-fix-opendbc
