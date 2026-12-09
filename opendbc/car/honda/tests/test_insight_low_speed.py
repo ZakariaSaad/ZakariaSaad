@@ -1,6 +1,6 @@
 import pytest
 
-from opendbc.can import CANPacker
+from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.interface import CarInterface
@@ -47,3 +47,40 @@ def test_zero_speed_uses_previous_control(active, accel, tmp_path, monkeypatch):
     ci.apply(command.as_reader(), structs.CarControlSP(), tick * 10_000_000)
 
   assert state.standstill == (not active or accel < 0.0 or accel >= 1e-3)
+
+
+def test_acc_control_stop_flags_follow_final_accel(tmp_path, monkeypatch):
+  monkeypatch.setenv("PARAMS_ROOT", str(tmp_path))
+  cp, sp = startup([eps()], alpha=True)
+  ci = CarInterface(cp, sp)
+  bus = CanBus(cp).pt
+  parser = CANParser(DBC[INSIGHT][Bus.pt], [("ACC_CONTROL", 0)], bus)
+  cc = structs.CarControl(enabled=True, longActive=True)
+
+  def send(long_state, requested, expected_accel, flags):
+    cc.actuators.longControlState = long_state
+    cc.actuators.accel = requested
+    for _ in range(2):  # Controller updates at 100 Hz, ACC_CONTROL at 50 Hz.
+      now = (ci.CC.frame + 1) * 10_000_000
+      ci.update([(now, [])])
+      applied, frames = ci.apply(cc.as_reader(), structs.CarControlSP(), now)
+      messages = [m for m in frames if m[0] == 0x1df and m[2] == bus]
+      if messages:
+        assert len(messages) == 1
+        parser.update([(now, messages)])
+        packed = parser.vl["ACC_CONTROL"]
+        assert applied.accel == pytest.approx(expected_accel)
+        assert packed["ACCEL_COMMAND"] == pytest.approx(expected_accel, abs=0.00501)
+        assert (packed["STANDSTILL"], packed["STANDSTILL_RELEASE"]) == flags
+        return
+    pytest.fail("missing Insight ACC_CONTROL")
+
+  send("pid", 0.03125, 0.03125, (0, 1))
+  # The stopping ramp keeps the adjusted acceleration positive after the request goes negative.
+  for step in range(1, 18):
+    final = 0.03125 - step * 0.002
+    send("stopping", -0.125, final, (0, 1) if final > 0.0 else (1, 0))
+  send("stopping", 0.0, 0.0, (1, 0))
+  send("stopping", 0.125, 0.125, (0, 1))
+  cc.longActive = False
+  send("off", 0.0, 0.0, (0, 0))
