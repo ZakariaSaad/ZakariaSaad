@@ -1,5 +1,6 @@
 import numpy as np
 from openpilot.cereal import log
+from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 
@@ -20,11 +21,14 @@ def get_accel_boost(personality=log.LongitudinalPersonality.standard):
 
 
 class AccelBoost:
-  def __init__(self, dt=DT_MDL):
+  def __init__(self, dt=DT_MDL, *, openpilot_longitudinal=False):
+    self.openpilot_longitudinal = openpilot_longitudinal
+    self.decelerating_approach = False
     self.plan_ahead_filter = FirstOrderFilter(0.0, 0.3, dt, initialized=False)  # smooths 1-3 frame blips in the plan
     self.bias_filter = FirstOrderFilter(0.0, 1.0, dt)  # the bias drops at once when the plan slows and comes back over ~1 s
 
   def reset(self):
+    self.decelerating_approach = False
     self.plan_ahead_filter.initialized = False
     self.bias_filter.x = 0.0
 
@@ -40,3 +44,16 @@ class AccelBoost:
 
     gas_boost = gate * gain * max(output_a_target_e2e, 0.0)  # boost gas only while the road ahead is clear, braking is left to the model
     return output_a_target_e2e + gas_boost + self.bias_filter.x
+
+  def limit_approach_boost(self, sm, model_accel, boosted_accel):
+    cs = sm['carState']
+    if (not self.openpilot_longitudinal or not sm['carControl'].longActive or cs.standstill or cs.vEgo <= 0.
+        or cs.gasPressed or cs.brakePressed or sm['modelV2'].action.desiredAcceleration > 0.):
+      self.decelerating_approach = False
+    elif cs.vEgo > 5.0 * CV.MPH_TO_MS:
+      self.decelerating_approach = cs.aEgo < 0.
+    elif self.decelerating_approach:
+      # Keep a rolling approach through the low-speed band while the model still asks to decelerate.
+      # Measured acceleration can turn positive when the existing bias overcomes the model.
+      return model_accel
+    return boosted_accel
