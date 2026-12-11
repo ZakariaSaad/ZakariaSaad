@@ -23,7 +23,8 @@ from opendbc.car.common.pid import PIDController
 from opendbc.car.honda import lane_path
 from opendbc.car.honda import hud_objects
 from opendbc.car.honda.nidec_long_helpers import (nidec_speed_lead_mps, nidec_speed_channel_pinned, nidec_set_speed_governed,
-                                                update_insight_braking, governing_set_speed)
+                                                update_insight_braking, governing_set_speed, InsightCoastLog)
+from opendbc.car.carlog import carlog
 from opendbc.car.honda.lateral_model import HondaLateralModel
 
 from opendbc.sunnypilot.car.honda.mads import MadsCarController
@@ -357,6 +358,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
 
     self.braking = False
     self.insight_braking = False  # Insight brake request hysteresis state
+    self.insight_coast_log = InsightCoastLog()  # logged only
+    self.insight_coast_parts = (0.0, 0.0, 0.0, 0.0)
     self.brake_steady = 0.
     self.brake_last = 0.
     self.apply_brake_last = 0
@@ -1275,6 +1278,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
           self.last_applied_brake = targetaccel
           self.accel = float(np.clip(targetaccel, self.params.BOSCH_ACCEL_MIN, self.params.BOSCH_ACCEL_MAX))
           gas_pedal_force = targetaccel + wind_brake_ms2 * self.windfactor + hill_brake + self.gasalpha
+          self.insight_coast_parts = (targetaccel, wind_brake_ms2 * self.windfactor, hill_brake, self.gasalpha)
 
           # live-learn gas pedal adjustments when openpilot is controlling gas
           if (actuators.longControlState == LongCtrlState.pid) and (not CS.out.gasPressed):
@@ -1329,6 +1333,11 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
           if self.CP.carFingerprint == CAR.HONDA_INSIGHT:
             self.insight_braking = update_insight_braking(self.insight_braking, gas_pedal_force, bool(CC.longActive))
             insight_braking = self.insight_braking
+            coast_msg = self.insight_coast_log.update(self.frame, CC.longActive, insight_braking, gas_pedal_force, CS.out.vEgo,
+                                                      governing_set_speed(CS.out.cruiseState.speed, hud_control.setSpeed),
+                                                      self.insight_coast_parts)
+            if coast_msg is not None:
+              carlog.info(coast_msg)
           if acc_available and (not self.insight_gas_offset or self.insight_gas_offset_panda_ready):
             # lowspeed_source is the Insight's last ENGINE_DATA.XMISSION_SPEED, also checked by Panda.
             use_offset = (self.insight_gas_offset and self.insight_gas_offset_panda_authority and actuators.longControlState == LongCtrlState.pid

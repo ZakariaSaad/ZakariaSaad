@@ -27,3 +27,17 @@ class TestInsightBrakeHysteresis(unittest.TestCase):
 
 if __name__ == "__main__":
   unittest.main()
+
+
+def test_insight_coast_log_events_only():
+  from opendbc.car.honda.nidec_long_helpers import InsightCoastLog
+  log = InsightCoastLog()
+  parts = (-0.05, 0.10, -0.20, 0.08)
+  assert log.update(0, True, False, 0.10, 20.0, 25.0, parts) is None  # gas
+  msg = log.update(2, True, False, -0.05, 20.0, 25.0, parts)
+  assert msg.startswith("INSIGHT_COAST enter") and "hill=-0.200" in msg
+  assert log.update(4, True, False, -0.08, 20.0, 25.0, parts) is None  # still coasting: no log
+  msg = log.update(52, True, True, -0.13, 20.0, 25.0, parts)
+  assert "exit reason=brake" in msg and "dur=0.50s" in msg and "min_force=-0.080" in msg
+  assert log.update(54, True, True, -0.13, 20.0, 25.0, parts) is None  # braking is not coast
+  assert log.update(56, False, False, -0.05, 20.0, 25.0, parts) is None  # long inactive is not coast
