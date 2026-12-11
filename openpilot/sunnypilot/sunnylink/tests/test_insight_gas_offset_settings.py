@@ -9,10 +9,12 @@ from types import SimpleNamespace
 import pytest
 
 from opendbc.car import structs
+from opendbc.car.honda.tests.test_insight_atm import eps, startup
 from opendbc.car.honda.values import CAR, HondaFlags, HondaSafetyFlags
 from openpilot.cereal import messaging
 from openpilot.common.params import Params
 from openpilot.sunnypilot.selfdrive.car import insight_gas_offset as setting
+from openpilot.sunnypilot.selfdrive.car import insight_gas_offset_drive as drive
 from openpilot.sunnypilot.selfdrive.car.insight_gas_offset_drive import PREFERENCE, SESSION, set_drive_phase
 from openpilot.sunnypilot.sunnylink.tests.test_insight_eps_ui import draw, gui as gui
 
@@ -58,22 +60,93 @@ def publish(state, *, started=False, pandas=None, missing="", invalid="", stale=
   return end
 
 
-@pytest.mark.parametrize("service", ["deviceState", "pandaStates"])
 @pytest.mark.parametrize("problem", ["missing", "stale", "invalid"])
-def test_missing_stale_or_invalid_messages_cannot_enable(state, service, problem):
-  publish(state, **{problem: service})
+def test_unconfirmed_device_state_cannot_enable(state, problem):
+  state.params.put_bool("OffroadMode", True, block=True)
+  publish(state, **{problem: "deviceState"})
   assert not setting.offset_offroad(state)
   assert not setting.save_offset_choice(state, True)
   assert not state.params.get_bool(PREFERENCE)
 
 
-@pytest.mark.parametrize("pandas", [[], [{"pandaType": "unknown"}], [{"pandaType": "cuatro"}] * 2,
-                                    [{"pandaType": "cuatro", "ignitionLine": True}],
-                                    [{"pandaType": "cuatro", "ignitionCan": True}]])
-def test_requires_one_recognized_panda_with_both_ignition_sources_off(state, pandas):
-  publish(state, pandas=pandas)
+@pytest.mark.parametrize("problem", ["missing", "stale", "invalid"])
+def test_confirmed_offroad_can_edit_without_usable_panda_telemetry(state, problem):
+  publish(state, **{problem: "pandaStates"})
+  assert setting.save_offset_choice(state, True)
+  assert setting.offset_status(state) == "Requested next drive"
+  assert setting.save_offset_choice(state, False)
+  assert setting.offset_status(state) == "Off next drive"
+
+
+def test_fresh_device_state_at_offroad_timeout_cadence_can_edit(state):
+  # hardwared can publish every five 150 ms poll timeouts in the absence of Panda data.
+  end = time.monotonic_ns()
+  for i in range(20):
+    now = end - (19 - i) * 750_000_000
+    msg = messaging.new_message("deviceState", valid=True, logMonoTime=now)
+    state.sm.update_msgs(now * 1e-9, [msg.as_reader()])
+  assert not state.sm.seen["pandaStates"]
+  assert state.sm.alive["deviceState"] and not state.sm.freq_ok["deviceState"]
+  assert setting.save_offset_choice(state, True)
+  assert setting.offset_status(state) == "Requested next drive"
+
+
+def test_ready_offroad_mode_can_select_next_drive(state):
+  params = state.params
+  params.put_bool("OpenpilotEnabledToggle", True, block=True)
+  ready = {"pandaType": "cuatro", "ignitionLine": True, "ignitionCan": True, "hondaInsightGasOffsetSupported": True}
+  now = publish(state, started=True, pandas=[ready])
+  set_drive_phase(params, True)
+
+  def confirm_phase(started):
+    # Feed the same Panda at 10 Hz throughout. Only the comma's drive state changes.
+    nonlocal now
+    for tick in range(5):
+      now += 100_000_000
+      panda = messaging.new_message("pandaStates", 1, valid=True, logMonoTime=now)
+      panda.pandaStates = [ready]
+      events = [panda.as_reader()]
+      if tick == 4:
+        msg = messaging.new_message("deviceState", valid=True, logMonoTime=now)
+        msg.deviceState.started = started
+        events.append(msg.as_reader())
+      state.sm.update_msgs(now * 1e-9, events)
+    set_drive_phase(params, started)
+
+  def verify_latch(enabled):
+    assert params.get(SESSION)["requested"] is enabled
+    allowed, _ = drive.requested_configuration(params, "mici", lambda: state.sm["pandaStates"][0].hondaInsightGasOffsetSupported)
+    cp, _ = startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=allowed)
+    drive.seal_configuration(params, cp)
+    assert drive.selected(cp) is enabled
+    assert params.get(SESSION)["effective"] is enabled
+
+  params.put_bool("OffroadMode", True, block=True)
+  assert not setting.save_offset_choice(state, True)  # still waiting for the comma to transition
+  confirm_phase(False)
+  assert setting.offset_status(state) == "Off next drive"
+  assert setting.save_offset_choice(state, True)
+  assert setting.offset_status(state) == "Requested next drive"
+
+  params.put_bool("OffroadMode", False, block=True)
+  confirm_phase(True)
+  verify_latch(True)
+  assert not setting.save_offset_choice(state, False)
+  assert params.get_bool(PREFERENCE)
+  assert params.get(SESSION)["effective"] is True
+
+  params.put_bool("OffroadMode", True, block=True)
+  confirm_phase(False)
+  assert setting.offset_status(state) == "Requested next drive"
+  assert setting.save_offset_choice(state, False)
+  assert setting.offset_status(state) == "Off next drive"
+
+  params.put_bool("OffroadMode", False, block=True)
+  confirm_phase(True)
+  verify_latch(False)
   assert not setting.save_offset_choice(state, True)
-  assert not state.params.get_bool(PREFERENCE)
+  assert not params.get_bool(PREFERENCE)
+  assert params.get("OnroadCycleRequested") is None
 
 
 def test_manager_and_local_onroad_state_each_veto_edits(state):
@@ -192,7 +265,8 @@ def test_comma4_page_rolls_back_an_edit_if_drive_starts_before_release(gui, stat
   from openpilot.system.ui.lib.application import MousePos
 
   app, _ = gui
-  publish(state)
+  state.params.put_bool("OffroadMode", True, block=True)
+  publish(state, pandas=[{"pandaType": "cuatro", "ignitionLine": True, "ignitionCan": True}])
   for key in ("params", "CP", "sm"):
     monkeypatch.setattr(ui_state, key, getattr(state, key))
   page = HondaLongitudinalLayout()

@@ -27,6 +27,11 @@ def _boot_id():
     return None
 
 
+def device_state_current(sm):
+  # hardwared can publish more slowly off-road while waiting for Panda messages.
+  return sm.seen["deviceState"] and sm.alive["deviceState"] and sm.valid["deviceState"]
+
+
 def set_drive_phase(params, started):
   # The UI writer takes the same lock and checks IsOffroad inside it.
   with offset_settings_lock(params):

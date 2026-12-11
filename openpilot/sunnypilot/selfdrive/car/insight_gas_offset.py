@@ -1,8 +1,9 @@
 """Parked settings for the Insight ACC gas encoding."""
 from opendbc.car.honda.values import CAR
-from openpilot.cereal import log
 from openpilot.common.hardware import HARDWARE
-from openpilot.sunnypilot.selfdrive.car.insight_gas_offset_drive import PREFERENCE, SESSION, offset_settings_lock, panda_ready, selected
+from openpilot.sunnypilot.selfdrive.car.insight_gas_offset_drive import (
+  PREFERENCE, SESSION, device_state_current, offset_settings_lock, panda_ready, selected,
+)
 from openpilot.sunnypilot.selfdrive.car.honda_longitudinal import confirmed_vehicle_identity, get_selected_car_identity
 
 
@@ -13,14 +14,9 @@ def offset_vehicle(state):
 
 
 def offset_offroad(state):
-  # UIState.is_offroad() can also be true before ignition and deviceState agree.
   sm = state.sm
-  if not (sm.seen["deviceState"] and sm.seen["pandaStates"] and sm.all_checks(["deviceState", "pandaStates"])):
-    return False
-  pandas = sm["pandaStates"]
-  return (not sm["deviceState"].started and len(pandas) == 1 and pandas[0].pandaType != log.PandaState.PandaType.unknown and
-          not (pandas[0].ignitionLine or pandas[0].ignitionCan) and state.params.get("IsOffroad") is True and
-          state.params.get(SESSION) is None)
+  return (device_state_current(sm) and not sm["deviceState"].started and
+          state.params.get("IsOffroad") is True and state.params.get(SESSION) is None)
 
 
 def save_offset_choice(state, value):
@@ -38,7 +34,7 @@ def offset_status(state):
     return next_drive
 
   sm = state.sm
-  if not sm.seen["deviceState"] or not sm.all_checks(["deviceState"]) or not sm["deviceState"].started:
+  if not device_state_current(sm) or not sm["deviceState"].started:
     return f"Waiting for drive state\n{next_drive}"
   if not sm.seen["carParams"] or not sm.valid["carParams"] or sm.logMonoTime["carParams"] < sm["deviceState"].startedMonoTime:
     return f"Waiting for car identification\n{next_drive}"
