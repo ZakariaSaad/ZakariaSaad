@@ -42,3 +42,24 @@ def nidec_set_speed_governed(v_ego: float, v_cruise: float, margin: float = NIDE
   cap on that route. Uses the same 2 m/s margin the gas-channel learners already apply.
   """
   return v_ego >= v_cruise - margin
+
+
+# Insight (Bosch) brake request hysteresis on gas_pedal_force, same band as the Civic
+# (bosch_longitudinal.BOSCH_BRAKE_FORCE_ON / _RELEASE). Between the two the previous state holds.
+INSIGHT_BRAKE_FORCE_ON = -0.12
+INSIGHT_BRAKE_FORCE_RELEASE = -0.02
+
+
+def update_insight_braking(braking: bool, gas_pedal_force: float, long_active: bool) -> bool:
+  """Brake request state: on below INSIGHT_BRAKE_FORCE_ON, off above INSIGHT_BRAKE_FORCE_RELEASE, held in between."""
+  if not long_active:
+    return False
+  if braking:
+    return gas_pedal_force <= INSIGHT_BRAKE_FORCE_RELEASE
+  return gas_pedal_force < INSIGHT_BRAKE_FORCE_ON
+
+
+def governing_set_speed(cruise_speed: float, hud_set_speed: float) -> float:
+  """Set speed (m/s) for nidec_set_speed_governed: the PCM's cruiseState.speed, or openpilot's own
+  hudControl.setSpeed when the car reports no cruise speed (Insight logs 0.0 for the whole drive)."""
+  return cruise_speed if cruise_speed > 0.0 else hud_set_speed
