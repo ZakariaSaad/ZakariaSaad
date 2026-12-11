@@ -9,15 +9,17 @@ from openpilot.sunnypilot.selfdrive.car.insight_gas_offset_drive import PREFEREN
 from openpilot.system.manager import manager
 
 
-@pytest.mark.parametrize(("explicit_offroad", "panda", "fresh_device", "retired"), [
-  (True, "ready", True, True),
-  (True, "missing", True, True),
-  (True, "ready", False, False),
-  (False, "ready", True, False),
-  (False, "missing", True, False),
-  (False, "ignition-off", True, True),
+@pytest.mark.parametrize(("explicit_offroad", "panda", "device", "retired"), [
+  (True, "ready", "offroad", True),
+  (True, "missing", "offroad", True),
+  (True, "ready", "stale", False),
+  (True, "ready", "invalid", False),
+  (True, "ready", "onroad", False),
+  (False, "ready", "offroad", False),
+  (False, "missing", "offroad", False),
+  (False, "ignition-off", "offroad", True),
 ])
-def test_manager_restarts_with_a_saved_drive(tmp_path, monkeypatch, explicit_offroad, panda, fresh_device, retired):
+def test_manager_restarts_with_a_saved_drive(tmp_path, monkeypatch, explicit_offroad, panda, device, retired):
   params = Params(str(tmp_path / "params"))
   params.put_bool(PREFERENCE, True, block=True)
   set_drive_phase(params, True)
@@ -32,14 +34,16 @@ def test_manager_restarts_with_a_saved_drive(tmp_path, monkeypatch, explicit_off
   now = time.monotonic()
   for sample in range(3):
     t = now - (2 - sample) * tick
-    events = [messaging.new_message("deviceState", valid=True, logMonoTime=int(t * 1e9))]
+    ds = messaging.new_message("deviceState", valid=device != "invalid", logMonoTime=int(t * 1e9))
+    ds.deviceState.started = device == "onroad"
+    events = [ds]
     if panda != "missing":
       msg = messaging.new_message("pandaStates", 1, valid=True, logMonoTime=int(t * 1e9))
       msg.pandaStates[0].pandaType = "cuatro"
       msg.pandaStates[0].ignitionLine = panda == "ready"
       events.append(msg)
     sm.update_msgs(t, [e.as_reader() for e in events])
-  if not fresh_device:
+  if device == "stale":
     sm.update_msgs(now + 6., [])
   monkeypatch.setattr(sm, "update", lambda timeout: None)
   monkeypatch.setattr(manager.messaging, "SubMaster", lambda *args, **kwargs: sm)
