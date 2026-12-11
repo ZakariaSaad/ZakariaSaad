@@ -26,6 +26,27 @@ def encoded(value):
   return base64.b64encode(str(value).encode()).decode()
 
 
+@pytest.mark.parametrize('is_offroad', [False, True])
+def test_gas_offset_is_local_only(identified, is_offroad):
+  params = identified.params
+  params.put_bool('IsOffroad', is_offroad, block=True)
+  original = {
+    'HondaInsightGasOffset': False,
+    'HondaInsightGasOffsetSession': {'requested': False, 'effective': False},
+    'HondaInsightGasOffsetLearners': {'gasalpha': 0.3},
+  }
+  for key, value in original.items():
+    params.put(key, value, block=True)
+  sunnylinkd.saveParams({
+    'HondaInsightGasOffset': encoded(True),
+    'HondaInsightGasOffsetSession': encoded('{"requested":true,"effective":true}'),
+    'HondaInsightGasOffsetLearners': encoded('{}'),
+    'IsMetric': encoded(True),
+  })
+  assert {key: params.get(key) for key in original} == original
+  assert params.get_bool('IsMetric')
+
+
 @pytest.fixture
 def identified(tmp_path, monkeypatch):
   root = str(tmp_path / 'params')

@@ -177,7 +177,7 @@ void fill_panda_can_state(cereal::PandaState::PandaCanState::Builder &cs, const 
   cs.setCanCoreResetCnt(can_health.can_core_reset_cnt);
 }
 
-std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, bool is_onroad, bool spoofing_started, bool always_offroad) {
+std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, PandaSafety &safety, bool is_onroad, bool spoofing_started, bool always_offroad) {
   // build msg
   MessageBuilder msg;
   auto evt = msg.initEvent();
@@ -198,6 +198,8 @@ std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, bool is_onroa
     }
     can_health[i] = *can_health_opt;
   }
+
+  safety.observeUptime(health.uptime_pkt);
 
   if (spoofing_started) {
     health.flags_pkt |= HEALTH_FLAG_IGNITION_LINE;
@@ -227,6 +229,7 @@ std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, bool is_onroa
 
   auto ps = pss[0];
   fill_panda_state(ps, panda->hw_type, health);
+  ps.setHondaInsightGasOffsetSupported(panda->insight_gas_offset_supported);
 
   auto cs = std::array{ps.initCanState0(), ps.initCanState1(), ps.initCanState2()};
   for (uint32_t j = 0; j < PANDA_CAN_CNT; j++) {
@@ -274,8 +277,8 @@ void send_peripheral_state(Panda *panda, PubMaster *pm) {
   pm->send("peripheralState", msg);
 }
 
-void process_panda_state(Panda *panda, PubMaster *pm, bool engaged, bool engaged_mads, bool is_onroad, bool spoofing_started, bool always_offroad) {
-  auto ignition_opt = send_panda_states(pm, panda, is_onroad, spoofing_started, always_offroad);
+void process_panda_state(Panda *panda, PubMaster *pm, PandaSafety &safety, bool engaged, bool engaged_mads, bool is_onroad, bool spoofing_started, bool always_offroad) {
+  auto ignition_opt = send_panda_states(pm, panda, safety, is_onroad, spoofing_started, always_offroad);
   if (!ignition_opt) {
     LOGE("Failed to get ignition_opt");
     return;
@@ -408,7 +411,7 @@ void pandad_run(Panda *panda) {
       }
       engaged_mads = process_mads_heartbeat(&sm);
       always_offroad = panda_safety.getOffroadMode();
-      process_panda_state(panda, &pm, engaged, engaged_mads, is_onroad, spoofing_started, always_offroad);
+      process_panda_state(panda, &pm, panda_safety, engaged, engaged_mads, is_onroad, spoofing_started, always_offroad);
       panda_safety.configureSafetyMode(is_onroad);
     }
 

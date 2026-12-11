@@ -19,6 +19,7 @@ class PandaSafety {
 public:
   PandaSafety(Panda *panda) : panda_(panda) {}
   void configureSafetyMode(bool is_onroad);
+  void observeUptime(uint32_t uptime);
   bool getOffroadMode();
 
 private:
@@ -26,6 +27,8 @@ private:
   std::vector<std::string> fetchCarParams();
   void setSafetyMode(const std::vector<std::string> &params_string);
 
+  std::optional<uint32_t> last_uptime_;
+  bool insight_offset_requested_ = false;
   bool initialized_ = false;
   bool log_once_ = false;
   bool safety_configured_ = false;

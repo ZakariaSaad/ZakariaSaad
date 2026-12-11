@@ -22,6 +22,7 @@ from openpilot.common.hardware.hw import Paths
 
 from openpilot.sunnypilot.system.params_migration import migrate_honda_angle_settings, run_migration
 from openpilot.sunnypilot.selfdrive.car.live_gas_reset import consume_reset
+from openpilot.sunnypilot.selfdrive.car.insight_gas_offset_drive import set_drive_phase
 
 
 def manager_init() -> None:
@@ -138,6 +139,7 @@ def manager_thread() -> None:
 
   started_prev = False
   ignition_prev = False
+  check_initial_offroad = True
 
   while True:
     sm.update(1000)
@@ -155,7 +157,14 @@ def manager_thread() -> None:
 
     # update offroad state for services that don't subscribe to deviceState
     if started != started_prev:
-      params.put_bool("IsOffroad", not started, block=True)
+      set_drive_phase(params, started)
+      check_initial_offroad = False
+    elif (check_initial_offroad and not started and sm.all_checks(["deviceState", "pandaStates"])
+          and len(sm["pandaStates"]) == 1 and sm["pandaStates"][0].pandaType != log.PandaState.PandaType.unknown and not ignition):
+      # A manager restart can initially see unknown/empty deviceState with ignition
+      # still on. Retire a previous session only when that initial off-road is confirmed.
+      set_drive_phase(params, False)
+      check_initial_offroad = False
 
     started_prev = started
     ignition_prev = ignition

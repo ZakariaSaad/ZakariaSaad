@@ -122,7 +122,7 @@ def test_honda_longitudinal_settings_show_stock_mvl_and_learner_reset(gui):
   ]
   small = HondaLongitudinalLayout()
   assert [item.get_text() for item in small._scroller.items] == [
-    "Enforce Factory Longitudinal Control", "Live Learning Gas", "reset live gas",
+    "Enforce Factory Longitudinal Control", "Live Learning Gas", "Insight experimental gas offset", "reset live gas",
   ]
   app.push_widget(small)
   draw(small)

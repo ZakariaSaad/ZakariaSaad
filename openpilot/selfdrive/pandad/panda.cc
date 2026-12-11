@@ -4,10 +4,12 @@
 
 #include <cassert>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 #include "openpilot/cereal/messaging/messaging.h"
 #include "common/swaglog.h"
+#include "opendbc/safety/modes/honda_insight_gas_offset.h"
 #include "common/util.h"
 
 const bool PANDAD_MAXOUT = getenv("PANDAD_MAXOUT") != nullptr;
@@ -113,12 +115,28 @@ std::optional<std::string> Panda::get_serial() {
   return err >= 0 ? std::make_optional(serial_buf) : std::nullopt;
 }
 
+Panda::FirmwareMatch Panda::match_firmware(cereal::PandaState::PandaType board, std::string_view file,
+                                          std::string_view image, std::string_view signature) {
+  if (signature.size() != 128 || image.size() <= signature.size() ||
+      image.substr(image.size() - signature.size()) != signature) {
+    return FirmwareMatch::mismatch;
+  }
+  // Only the signed body can advertise this policy. Match the whole versioned string.
+  const auto body = image.substr(0, image.size() - signature.size());
+  constexpr std::string_view marker(HONDA_INSIGHT_GAS_OFFSET_CAPABILITY, sizeof(HONDA_INSIGHT_GAS_OFFSET_CAPABILITY));
+  return board == cereal::PandaState::PandaType::CUATRO && file == "panda_h7.bin.signed" &&
+         body.find(marker) != std::string_view::npos ? FirmwareMatch::insightGasOffset : FirmwareMatch::baseline;
+}
+
 bool Panda::up_to_date() {
+  insight_gas_offset_supported = false;
   if (auto fw_sig = get_firmware_version()) {
+    std::string_view signature(reinterpret_cast<const char *>(fw_sig->data()), fw_sig->size());
     for (auto fn : { "panda.bin.signed", "panda_h7.bin.signed" }) {
       auto content = util::read_file(std::string("../../../panda/board/obj/") + fn);
-      if (content.size() >= fw_sig->size() &&
-          memcmp(content.data() + content.size() - fw_sig->size(), fw_sig->data(), fw_sig->size()) == 0) {
+      const auto match = match_firmware(hw_type, fn, content, signature);
+      if (match != FirmwareMatch::mismatch) {
+        insight_gas_offset_supported = match == FirmwareMatch::insightGasOffset;
         return true;
       }
     }

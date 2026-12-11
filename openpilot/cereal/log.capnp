@@ -574,6 +574,7 @@ struct PandaState @0xa7649e2575e4591e {
 
   nmiReset @40 :Bool;
   hardfaultReset @41 :Bool;
+  hondaInsightGasOffsetSupported @42 :Bool;
 
   enum FaultStatus {
     none @0;

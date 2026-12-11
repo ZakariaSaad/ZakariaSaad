@@ -56,6 +56,7 @@ BLOCKED_PARAMS = {
   "OnroadCycleRequested",      # Prevent remote cycle trigger
   "ParamsVersion",         # Device-managed version counter
   "IsOffroad", "IsEngaged", "CarParams", "CarParamsPersistent", "CarParamsSP", "CarParamsSPPersistent",
+  "HondaInsightGasOffset", "HondaInsightGasOffsetSession", "HondaInsightGasOffsetLearners",
   "HondaEpsFirmwareVerifiedSha256", "HondaEpsFirmwareAttestation", "HondaEpsFirmwareDriveConfig", "HondaEpsFirmwareStatus",
   "NavigationModelDrivingEnabled", "NavigationModelCandidate", "NavigationModelManifest", "NavigationModelRuntimeState", "NavigationModelInputsEnabled",
   "ModelManager_SelectionRequest", "ModelManager_SelectionState", "ModelManager_SelectionStatus",

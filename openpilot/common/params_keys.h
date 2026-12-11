@@ -201,6 +201,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"IsLdwEnabled", {PERSISTENT | BACKUP, BOOL}},
     {"IsLiveStreaming", {CLEAR_ON_MANAGER_START | CLEAR_ON_IGNITION_ON, BOOL}},
     {"IsMetric", {PERSISTENT | BACKUP, BOOL}},
+    {"HondaInsightGasOffsetLearners", {PERSISTENT, JSON}},
+    {"HondaInsightGasOffsetSession", {PERSISTENT, JSON}},
     {"IsOffroad", {CLEAR_ON_MANAGER_START, BOOL}},
     {"IsRhdDetected", {PERSISTENT, BOOL}},
     {"IsReleaseBranch", {CLEAR_ON_MANAGER_START, BOOL}},
@@ -407,6 +409,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     // sunnypilot car specific params
     {"HondaEnforceStockLongitudinal", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"HondaInsightGasOffset", {PERSISTENT, BOOL, "0"}},
     {"HondaMepsAngleMode", {PERSISTENT, BOOL, "1"}},
     {"HondaEpsAngleRateLimit", {PERSISTENT, INT, "170"}},
     {"HondaMinSteerSpeed", {PERSISTENT, INT, "1"}},

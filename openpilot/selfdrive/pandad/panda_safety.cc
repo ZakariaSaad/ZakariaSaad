@@ -1,6 +1,19 @@
 #include "selfdrive/pandad/pandad.h"
 #include "openpilot/cereal/messaging/messaging.h"
 #include "common/swaglog.h"
+#include "opendbc/safety/modes/honda_insight_gas_offset.h"
+
+void PandaSafety::observeUptime(uint32_t uptime) {
+  if (last_uptime_ && uptime < *last_uptime_) {
+    // A board reset can preserve the host connection. Verify its running image again.
+    panda_->up_to_date();
+    if (insight_offset_requested_) {
+      initialized_ = false;
+      safety_configured_ = false;
+    }
+  }
+  last_uptime_ = uptime;
+}
 
 void PandaSafety::configureSafetyMode(bool is_onroad) {
   if (is_onroad && !safety_configured_) {
@@ -14,6 +27,7 @@ void PandaSafety::configureSafetyMode(bool is_onroad) {
       safety_configured_ = true;
     }
   } else if (!is_onroad) {
+    insight_offset_requested_ = false;
     initialized_ = false;
     safety_configured_ = false;
     log_once_ = false;
@@ -52,7 +66,11 @@ std::vector<std::string> PandaSafety::fetchCarParams() {
   if (!params_.getBool("ControlsReady")) {
     return {};
   }
-  return {params_.get("CarParams"), params_.get("CarParamsSP")};
+  std::vector<std::string> params{params_.get("CarParams"), params_.get("CarParamsSP")};
+  if (params[0].empty() || params[1].empty()) {
+    return {};
+  }
+  return params;
 }
 
 // TODO-SP: Use structs instead of vector
@@ -67,11 +85,27 @@ void PandaSafety::setSafetyMode(const std::vector<std::string> &params_string) {
   cereal::CarParamsSP::Reader car_params_sp = cmsg_sp.getRoot<cereal::CarParamsSP>();
 
   auto safety_configs = car_params.getSafetyConfigs();
+  if (safety_configs.size() == 0) {
+    panda_->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
+    return;
+  }
   uint16_t alternative_experience = car_params.getAlternativeExperience();
   uint16_t safety_param_sp = car_params_sp.getSafetyParam();
 
   cereal::CarParams::SafetyModel safety_model = safety_configs[0].getSafetyModel();
   uint16_t safety_param = safety_configs[0].getSafetyParam();
+
+  // A replacement or restarted Panda must independently support the latched drive.
+  // An older Honda firmware can echo an unknown param without implementing its policy.
+  insight_offset_requested_ = safety_model == cereal::CarParams::SafetyModel::HONDA_BOSCH && (safety_param & HONDA_INSIGHT_GAS_OFFSET_FLAG);
+  if (insight_offset_requested_ &&
+      (!panda_->insight_gas_offset_supported || car_params.getCarFingerprint() != "HONDA_INSIGHT" ||
+       !car_params.getOpenpilotLongitudinalControl() || car_params.getPassive() || car_params.getPcmCruise() ||
+       safety_configs.size() != 1 || !honda_insight_gas_offset_config(safety_param, safety_param_sp))) {
+    LOGE("Insight gas offset unavailable on connected Panda; leaving safety in noOutput");
+    panda_->set_safety_model(cereal::CarParams::SafetyModel::NO_OUTPUT);
+    return;
+  }
 
   LOGW("setting safety model: %d, param: %d, alternative experience: %d, param_sp: %d", (int)safety_model, safety_param, alternative_experience, safety_param_sp);
   panda_->set_alternative_experience(alternative_experience, safety_param_sp);
