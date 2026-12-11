@@ -2,7 +2,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from opendbc.car import car_helpers, gen_empty_fingerprint
+from opendbc.car import car_helpers, gen_empty_fingerprint, structs
+from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.values import CAR
 from opendbc.car.structs import car
 
@@ -170,11 +171,32 @@ def test_lost_profile_stops_acc_until_independently_matched(mismatch):
   assert drive.panda_readback(cp, good, True, True, frequency_ok=False) == (True, False)
 
 
-@pytest.mark.parametrize("unhealthy", [{"controlsAllowedLongitudinal": False}, {"safetyRxChecksInvalid": True},
-                                       {"faultStatus": "faultTemp"}, {"faults": ["relayMalfunction"]}, {"heartbeatLost": True}])
-def test_matched_panda_without_authority_uses_common_baseline(unhealthy):
-  cp, _ = startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=True)
-  assert drive.panda_readback(cp, panda(cp, **unhealthy).pandaStates, True, True) == (True, False)
+@pytest.mark.parametrize(("changes", "current", "expected_offset"), [
+  ({"faultStatus": "none"}, True, -128), ({"faults": []}, True, -128), ({}, True, -128),
+  ({"controlsAllowedLongitudinal": False}, True, 0), ({"safetyRxChecksInvalid": True}, True, 0),
+  ({"heartbeatLost": True}, True, 0), ({}, False, 0), ({"safetyParam": 0x3002}, True, None),
+])
+def test_encoder_follows_panda_authority_with_diagnostic_fault(tmp_path, monkeypatch, changes, current, expected_offset):
+  monkeypatch.setenv("PARAMS_ROOT", str(tmp_path))
+  cp, sp = startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=True)
+  ci = CarInterface(cp, sp)
+  values = {"faultStatus": "faultTemp", "faults": ["interruptRateCan2"], **changes}
+  ps = panda(cp, **values).pandaStates
+  ci.CC.insight_gas_offset_panda_ready, ci.CC.insight_gas_offset_panda_authority = drive.panda_readback(cp, ps, current, previously_matched=True)
+
+  cc = structs.CarControl(enabled=True, longActive=True)
+  cc.actuators.longControlState = "pid"
+  cc.actuators.accel = 0.8
+  now = 10_000_000
+  cs, _ = ci.update([(now, [])])
+  cs.canValid, cs.standstill, cs.vEgo = True, False, 10.0
+  ci.CS.lowspeed_source = 36.0
+  _, frames = ci.apply(cc.as_reader(), structs.CarControlSP(), now)
+  gas_words = [int.from_bytes(data[:2], "big", signed=True) for address, data, bus in frames if (address, bus) == (0x1df, 1)]
+  assert 0 <= ci.CC.gas < 128
+  assert gas_words == ([] if expected_offset is None else [round(ci.CC.gas) + expected_offset])
+  assert ps[0].faultStatus == values["faultStatus"]
+  assert [str(fault) for fault in ps[0].faults] == values["faults"]
 
 
 def test_actual_card_constructor_and_publication(tmp_path, monkeypatch):

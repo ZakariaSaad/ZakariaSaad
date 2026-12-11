@@ -113,6 +113,5 @@ def panda_readback(CP, states, current, previously_matched, frequency_ok=True):
   if not panda_ready(CP, states):
     return False, False
   ps = states[0]
-  authority = (ps.controlsAllowedLongitudinal and not ps.safetyRxChecksInvalid and not ps.heartbeatLost and
-               ps.faultStatus == log.PandaState.FaultStatus.none and not len(ps.faults))
+  authority = ps.controlsAllowedLongitudinal and not ps.safetyRxChecksInvalid and not ps.heartbeatLost
   return True, authority and frequency_ok
