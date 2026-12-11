@@ -16,7 +16,7 @@ from opendbc.car.chrysler.values import ChryslerFlags
 from opendbc.car.ford.values import FordFlags
 from opendbc.car.gm.values import GMFlags
 from opendbc.car.honda.honda_meps_angle_mode import ANGLE_MODE_PARAM, apply_angle_mode
-from opendbc.car.honda.values import HondaFlags, HondaSafetyFlags
+from opendbc.car.honda.values import HondaFlags, HondaSafetyFlags, insight_gas_offset_eligible
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.car.subaru.values import SubaruFlags
 from opendbc.car.toyota.values import ToyotaFlags
@@ -200,6 +200,11 @@ def _initialize_honda(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_
       CP_SP.safetyParam |= HondaSafetyFlagsSP.STOCK_LONGITUDINAL
       if CP.flags & HondaFlags.BOSCH:
         CP.safetyConfigs[-1].safetyParam &= ~HondaSafetyFlags.BOSCH_LONG.value
+
+    # card supplies a drive-scoped decision after checking the attached Panda firmware and device.
+    # The controller and pandad both consume the same bit in the finished CarParams.
+    if params_dict.get("InsightGasOffsetDriveEnabled") == 1 and CP_SP.safetyParam == 0 and insight_gas_offset_eligible(CP):
+      CP.safetyConfigs[0].safetyParam |= HondaSafetyFlags.INSIGHT_GAS_OFFSET.value
 
 
 def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:

@@ -98,6 +98,7 @@ class HondaSafetyFlags(IntFlag):
   # RLX: a bridge panda relays the stock camera's LKAS_HUD from the steer bus onto the powertrain bus
   RLX_STEER_BRIDGE = 64
   NO_ENGINE_DATA_MSG = 128
+  INSIGHT_GAS_OFFSET = 256
   MEPS_ANGLE = 4096
 
 
@@ -126,6 +127,24 @@ class HondaFlags(IntFlag):
   LKAS_MINSPEED_CUTOFF = 8192
   HYBRID_ALT_BRAKEHOLD = 16384  # Some Nidec Hybrids use a different brakehold
   MVL_LONGITUDINAL = 131072  # Live Learning Gas selected at startup.
+
+
+def insight_gas_offset_eligible(CP) -> bool:
+  if (CP.brand != "honda" or CP.carFingerprint != CAR.HONDA_INSIGHT or CP.fingerprintSource == "fixed" or CP.fuzzyFingerprint
+      or not CP.openpilotLongitudinalControl or CP.pcmCruise or CP.dashcamOnly or CP.passive
+      or not CP.flags & HondaFlags.BOSCH or CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_CANFD)
+      or len(CP.safetyConfigs) != 1):
+    return False
+  cfg = CP.safetyConfigs[0]
+  # The two supported Bosch profiles use the standard brake and transmission-speed RX paths.
+  # The Insight ATM geometry is profile 1 (bit 13); torque and angle steering are both supported.
+  base = cfg.safetyParam & ~HondaSafetyFlags.INSIGHT_GAS_OFFSET.value
+  return cfg.safetyModel == "hondaBosch" and base in (HondaSafetyFlags.BOSCH_LONG,
+                                                      HondaSafetyFlags.BOSCH_LONG | HondaSafetyFlags.MEPS_ANGLE | (1 << 13))
+
+
+def insight_gas_offset_enabled(CP) -> bool:
+  return insight_gas_offset_eligible(CP) and bool(CP.safetyConfigs[0].safetyParam & HondaSafetyFlags.INSIGHT_GAS_OFFSET)
 
 
 # Car button codes

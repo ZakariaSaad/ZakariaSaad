@@ -1,4 +1,5 @@
 import math
+import sys
 import threading
 import time
 from collections import deque
@@ -15,7 +16,7 @@ from opendbc.car.honda.angle_profiles import angle_profile
 from opendbc.car.honda.honda_meps_angle_mode import ENGAGE_FADE_S, AngleModeSender, angle_mode
 from opendbc.car.honda.meps.protocol import V3_DRIVE, V3_STANDBY
 from opendbc.car.honda.modified_eps import below_min_steer_speed, current_settings
-from opendbc.car.honda.values import insight_atm_image
+from opendbc.car.honda.values import insight_atm_image, insight_gas_offset_enabled
 from opendbc.car.honda.values import CAR, HONDA_BOSCH, CruiseButtons, HondaFlags, CarControllerParams, CruiseSettings
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.common.pid import PIDController
@@ -237,6 +238,31 @@ def band_weights(bands, v_ego):
   return weights
 
 
+GAS_LEARNER_DEFAULTS = {"HondaGasFactorParams": 1.0, "HondaGasAlphaParams": 0.0, "HondaWindFactorParams": 1.0}
+INSIGHT_GAS_LEARNERS = "HondaInsightGasOffsetLearners"
+
+
+def load_gas_learners(params, offset):
+  if offset:
+    profile = params.get(INSIGHT_GAS_LEARNERS)
+    values = GAS_LEARNER_DEFAULTS.copy()
+    if profile is None:
+      # First use starts at the original Insight defaults, independently of the normal tune.
+      params.put(INSIGHT_GAS_LEARNERS, values, block=True)
+    elif isinstance(profile, dict):
+      for key in values:
+        value = profile.get(key)
+        if type(value) in (int, float) and abs(value) <= sys.float_info.max:
+          values[key] = float(value)
+    return values
+
+  values = {}
+  for key, default in GAS_LEARNER_DEFAULTS.items():
+    value = params.get(key)
+    values[key] = default if value is None else value
+  return values
+
+
 class HondaParamWriter:
   # Each Params.put is write + fsync + rename + fsync(dir); the dir fsync forces an ext4 journal
   # commit that first flushes every dirty page in the filesystem (loggerd's buffered video). The
@@ -248,12 +274,29 @@ class HondaParamWriter:
   def __init__(self):
     self._params = Params()
     self._queue = Queue()
-    self._written: dict[str, float] = {}
+    self._written = {}
+    self._final_keys = set()
+    self._lock = threading.Lock()
     self._thread = threading.Thread(target=self._run, name="honda-param-writer", daemon=True)
     self._thread.start()
 
   def put_many(self, values):
-    self._queue.put({key: float(value) for key, value in values.items()})
+    self._queue.put({key: value.copy() if isinstance(value, dict) else float(value) for key, value in values.items()})
+
+  def _write(self, key, value):
+    if key not in self._final_keys and self._written.get(key) != value:
+      self._params.put(key, value, block=True)
+      self._written[key] = value
+      return True
+    return False
+
+  def finish(self, values):
+    # Serialize with an in-flight disk write, then retire just these keys. Older items
+    # in the queue or worker's private pending map cannot overwrite the final snapshot.
+    with self._lock:
+      for key, value in values.items():
+        self._write(key, value)
+        self._final_keys.add(key)
 
   def _drain(self, pending, block):
     # Collapse queued snapshots so delayed writes keep only the newest value per key.
@@ -266,22 +309,20 @@ class HondaParamWriter:
       pass
 
   def _run(self):
-    pending: dict[str, float] = {}
+    pending = {}
     while True:
       self._drain(pending, block=not pending)
 
       key, value = next(iter(pending.items()))
       del pending[key]
-      if self._written.get(key) == value:
-        continue
-
       # block=True keeps the pacing on the disk op itself rather than on a handoff to the
       # C++ async queue, which would re-create the burst
       # a key that is not registered in this openpilot build must not take the writer thread
       # down with it (every other learned value would silently stop persisting)
       try:
-        self._params.put(key, value, block=True)
-        self._written[key] = value
+        with self._lock:
+          if not self._write(key, value):
+            continue
       except Exception:
         pass
       time.sleep(self.PARAM_WRITE_SPACING)
@@ -296,6 +337,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     IntelligentCruiseButtonManagementInterface.__init__(self, CP, CP_SP)
     EpsModCarController.__init__(self, CP, CP_SP)
     self.packer = CANPacker(dbc_names[Bus.pt])
+    self.insight_gas_offset = insight_gas_offset_enabled(CP)
+    self.insight_gas_offset_panda_ready = False
+    self.insight_gas_offset_panda_authority = False
     self.params = CarControllerParams(CP)
     self.CAN = hondacan.CanBus(CP)
     self.hud_object_author = hud_objects.HudObjectAuthor()
@@ -331,10 +375,11 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.last_lkas_button_frame = 0
     self.radar_disable_counter = 0
 
-    self.gasalpha = 0.0 if (Params().get("HondaGasAlphaParams") is None) else Params().get("HondaGasAlphaParams")
-    self.gasfactor = 1.0 if (Params().get("HondaGasFactorParams") is None) else Params().get("HondaGasFactorParams")
+    gas_learners = load_gas_learners(Params(), self.insight_gas_offset)
+    self.gasalpha = gas_learners["HondaGasAlphaParams"]
+    self.gasfactor = gas_learners["HondaGasFactorParams"]
     self.gasfactor_before_gasmax = self.gasfactor
-    self.windfactor = 1.0 if (Params().get("HondaWindFactorParams") is None) else Params().get("HondaWindFactorParams")
+    self.windfactor = gas_learners["HondaWindFactorParams"]
     self.windfactor_before_gasmax = self.windfactor_before_brake = self.windfactor
     self.pitch = 0.0
     self.radar_mux = 0
@@ -379,6 +424,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.creep_factor = 1.0 if (Params().get("HondaCreepFactorParams") is None) else Params().get("HondaCreepFactorParams")
 
     def load_param(key, default):
+      if key in gas_learners:
+        return gas_learners[key]
       value = Params().get(key)
       return float(default) if value is None else float(value)
 
@@ -428,8 +475,6 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       self.speed_factors[band] = load_param(NIDEC_SPEED_FACTOR_KEYS[band], old_two_band_blend(sf_low, sf_high, band_speed))
       self.speed_alphas[band] = load_param(NIDEC_SPEED_ALPHA_KEYS[band], old_two_band_blend(sa_low, sa_high, band_speed))
 
-    self.windfactor = 1.0 if (Params().get("HondaWindFactorParams") is None) else Params().get("HondaWindFactorParams")
-    self.windfactor_before_gasmax = self.windfactor_before_brake = self.windfactor
     self.sat_accel = load_param("HondaSatAccelParams", NIDEC_SAT_ACCEL_DEFAULT)
     self.sat_deficit_frames = self.sat_excess_frames = 0
     # (accel, wire gas pinned, speed-channel learn gate) per frame, read back a servo lag later
@@ -509,6 +554,15 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       "55": 1.0 if (Params().get("HondaLatAccelFactor55Params") is None) else Params().get("HondaLatAccelFactor55Params"),
       "60": 1.0 if (Params().get("HondaLatAccelFactor60Params") is None) else Params().get("HondaLatAccelFactor60Params")
     }
+
+  def _gas_learner_snapshot(self):
+    values = {"HondaGasFactorParams": float(self.gasfactor), "HondaGasAlphaParams": float(self.gasalpha),
+              "HondaWindFactorParams": float(self.windfactor)}
+    return {INSIGHT_GAS_LEARNERS: values} if self.insight_gas_offset else values
+
+  def finish_gas_learning(self):
+    if self.CP.carFingerprint == CAR.HONDA_INSIGHT and self.CP.openpilotLongitudinalControl:
+      self.param_writer.finish(self._gas_learner_snapshot())
 
   def _mvl_steering(self, CC, CS):
     actuators = CC.actuators
@@ -1266,9 +1320,15 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
           self.stopping_counter = self.stopping_counter + 1 if stopping else 0
           # CAN FD: never overlap the stock radar's own ACC_CONTROL stream; ours starts within a few
           # frames of the radar going silent (see the deferred radar disable above)
-          if not (self.CP.flags & HondaFlags.BOSCH_CANFD and CS.stock_acc_alive):
+          acc_available = not (self.CP.flags & HondaFlags.BOSCH_CANFD and CS.stock_acc_alive)
+          if acc_available and (not self.insight_gas_offset or self.insight_gas_offset_panda_ready):
+            # lowspeed_source is the Insight's last ENGINE_DATA.XMISSION_SPEED, also checked by Panda.
+            use_offset = (self.insight_gas_offset and self.insight_gas_offset_panda_authority and actuators.longControlState == LongCtrlState.pid
+                          and CS.out.canValid and CS.lowspeed_source > 0 and not CS.out.standstill
+                          and not CS.out.gasPressed and not CS.out.brakePressed and not CS.out.stockAeb
+                          and not CS.out.brakeHoldActive and not CS.out.parkingBrake)
             can_sends.extend(hondacan.create_acc_commands(self.packer, self.CAN, CC.enabled, CC.longActive, self.accel, self.gas,
-                                                          self.stopping_counter, self.CP, gas_pedal_force))
+                                                          self.stopping_counter, self.CP, gas_pedal_force, insight_gas_offset=use_offset))
         elif not (self.CP_SP.flags & HondaFlagsSP.STOCK_LONGITUDINAL):
           apply_brake = np.clip(self.brake_last - wind_brake, 0.0, 1.0)
           if (apply_brake > 0) and (actuators.longControlState == LongCtrlState.pid) and (CS.out.vEgo > 1e-5) and (not CS.out.stockAeb):
@@ -1514,11 +1574,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     if self.frame % 6000 == 0:
       if self.CP.flags & HondaFlags.BOSCH or self.CP_SP.enableGasInterceptor:
         # the interceptor path learns gasfactor/windfactor like Bosch (gasalpha stays at its loaded value)
-        self.param_writer.put_many({
-          "HondaGasAlphaParams": self.gasalpha,
-          "HondaGasFactorParams": self.gasfactor,
-          "HondaWindFactorParams": self.windfactor,
-        })
+        self.param_writer.put_many(self._gas_learner_snapshot())
       elif self.CP.openpilotLongitudinalControl and not (self.CP.flags & HondaFlags.BOSCH) and not self.CP_SP.enableGasInterceptor and \
            not (self.CP_SP.flags & HondaFlagsSP.STOCK_LONGITUDINAL):
         learned_values = {

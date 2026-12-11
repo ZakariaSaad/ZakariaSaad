@@ -2,6 +2,7 @@
 
 #include "opendbc/safety/declarations.h"
 #include "opendbc/safety/modes/honda_insight_angle.h"
+#include "opendbc/safety/modes/honda_insight_gas_offset.h"
 
 // All common address checks except SCM_BUTTONS and ENGINE_DATA which aren't on some safety configurations
 #define HONDA_BASE_RX_CHECKS(pt_bus)                                                                                                      \
@@ -53,6 +54,11 @@ static bool honda_brake_switch_prev = false;
 static bool honda_alt_brake_msg = false;
 static bool honda_fwd_brake = false;
 static bool honda_bosch_long = false;
+static bool honda_insight_gas_offset = false;
+#ifdef ALLOW_DEBUG
+// pandad also matches the running Panda's signature to this locally built firmware.
+static const char honda_insight_gas_capability[] __attribute__((used)) = HONDA_INSIGHT_GAS_OFFSET_CAPABILITY;
+#endif
 static bool honda_bosch_radarless = false;
 static bool honda_bosch_canfd = false;
 static bool honda_nidec_hybrid = false;
@@ -257,6 +263,21 @@ static void honda_rx_hook(const CANPacket_t *msg) {
   }
 }
 
+// Until all configured RX sources are current, use the ordinary Honda gas policy.
+// Check the initial samples explicitly: the first periodic safety tick may not have run yet.
+static bool honda_insight_gas_rx_ready(void) {
+  bool ready = !safety_rx_checks_invalid;
+  const uint32_t now = microsecond_timer_get();
+  for (int i = 0; i < current_safety_config.rx_checks_len; i++) {
+    const RxCheck *check = &current_safety_config.rx_checks[i];
+    ready = ready && check->status.msg_seen && check->status.valid_checksum &&
+            check->status.valid_quality_flag && !check->status.lagging &&
+            (check->status.wrong_counters < MAX_WRONG_COUNTERS) &&
+            (safety_get_ts_elapsed(now, check->status.last_timestamp) <= 1000000U);
+  }
+  return ready;
+}
+
 static bool honda_tx_hook(const CANPacket_t *msg) {
   const LongitudinalLimits HONDA_BOSCH_LONG_LIMITS = {
     .max_accel = 200,   // accel is used for brakes
@@ -329,6 +350,14 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
 
     bool violation = false;
     violation |= longitudinal_accel_checks(accel, HONDA_BOSCH_LONG_LIMITS);
+    // Positive raw words and the inactive sentinel already have a baseline interpretation.
+    // Only the signed extension needs independent motion, pedal and gas-side evidence.
+    if (honda_insight_gas_offset && (gas >= -128) && (gas < 0) && vehicle_moving &&
+        acc_main_on && !gas_pressed && !brake_pressed && !regen_braking &&
+        ((msg->data[2] >> 5U) == 5U) && GET_BIT(msg, 36U) && !GET_BIT(msg, 35U) &&
+        !GET_BIT(msg, 34U) && !GET_BIT(msg, 62U) && honda_insight_gas_rx_ready()) {
+      gas += 128;
+    }
     violation |= longitudinal_gas_checks(gas, HONDA_BOSCH_LONG_LIMITS);
 
     // AEB: block all actuation
@@ -473,6 +502,7 @@ static safety_config honda_nidec_init(uint16_t param) {
   honda_fwd_brake = false;
   honda_alt_brake_msg = false;
   honda_bosch_long = false;
+  honda_insight_gas_offset = false;
   honda_bosch_radarless = false;
   honda_bosch_canfd = false;
   honda_no_engine_data_msg = false;
@@ -677,10 +707,16 @@ static safety_config honda_bosch_init(uint16_t param) {
   honda_stock_longitudinal = false;
 
   // radar disabled so allow gas/brakes
+  honda_insight_gas_offset = false;
 #ifdef ALLOW_DEBUG
   const uint16_t HONDA_PARAM_BOSCH_LONG = 2;
   honda_bosch_long = GET_FLAG(param, HONDA_PARAM_BOSCH_LONG);
+  honda_insight_gas_offset = honda_insight_gas_offset_config(param, current_safety_param_sp);
 #endif
+  // Panda health must acknowledge the effective policy, including when the SP request did not take effect.
+  if (!honda_insight_gas_offset) {
+    current_safety_param &= (uint16_t)~HONDA_INSIGHT_GAS_OFFSET_FLAG;
+  }
 
   safety_config ret;
   if (honda_angle_insight) {

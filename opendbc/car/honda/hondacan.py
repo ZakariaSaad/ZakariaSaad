@@ -1,6 +1,6 @@
 from opendbc.car import CanBusBase
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.honda.values import (HondaFlags, CAR)
+from opendbc.car.honda.values import CAR, HondaFlags, insight_gas_offset_enabled
 from opendbc.sunnypilot.car.honda.values_ext import HondaFlagsSP
 
 # CAN bus layout with relay
@@ -76,7 +76,7 @@ def create_brake_command(packer, CAN, apply_brake, pump_on, pcm_override, pcm_ca
   return packer.make_can_msg("BRAKE_COMMAND", CAN.pt, values)
 
 
-def create_acc_commands(packer, CAN, enabled, active, accel, gas, stopping_counter, CP, gas_force):
+def create_acc_commands(packer, CAN, enabled, active, accel, gas, stopping_counter, CP, gas_force, *, insight_gas_offset=False):
   commands = []
 
   control_on = 5 if enabled else 0
@@ -100,10 +100,15 @@ def create_acc_commands(packer, CAN, enabled, active, accel, gas, stopping_count
       else stopping_counter > 200,
     })
   else:
+    # Both names address the same signed word; only the experimental TX signal has a +128 physical offset.
+    # Use the original signal for inactive gas, including brake handoffs and the exact -30000 sentinel.
+    shift_gas = (insight_gas_offset and enabled and standstill_release and gas_force > 0 and 0 <= gas_command <= 2200
+                 and CAN.pt == 1 and insight_gas_offset_enabled(CP))
+    gas_signal = "INSIGHT_GAS_COMMAND_OFFSET" if shift_gas else "GAS_COMMAND"
     acc_control_values.update({
       # setting CONTROL_ON causes car to set POWERTRAIN_DATA->ACC_STATUS = 1
       "CONTROL_ON": control_on,
-      "GAS_COMMAND": gas_command,  # used for gas
+      gas_signal: gas_command,
       "BRAKE_LIGHTS": braking,
       "BRAKE_REQUEST": braking,
       "STANDSTILL_RELEASE": standstill_release,
