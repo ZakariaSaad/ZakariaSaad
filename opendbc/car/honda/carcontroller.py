@@ -22,7 +22,9 @@ from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.common.pid import PIDController
 from opendbc.car.honda import lane_path
 from opendbc.car.honda import hud_objects
-from opendbc.car.honda.nidec_long_helpers import nidec_speed_lead_mps, nidec_speed_channel_pinned, nidec_set_speed_governed
+from opendbc.car.honda.nidec_long_helpers import (nidec_speed_lead_mps, nidec_speed_channel_pinned, nidec_set_speed_governed,
+                                                update_insight_braking, governing_set_speed, InsightCoastLog)
+from opendbc.car.carlog import carlog
 from opendbc.car.honda.lateral_model import HondaLateralModel
 
 from opendbc.sunnypilot.car.honda.mads import MadsCarController
@@ -355,6 +357,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.param_writer = HondaParamWriter()
 
     self.braking = False
+    self.insight_braking = False  # Insight brake request hysteresis state
+    self.insight_coast_log = InsightCoastLog()  # logged only
+    self.insight_coast_parts = (0.0, 0.0, 0.0, 0.0)
     self.brake_steady = 0.
     self.brake_last = 0.
     self.apply_brake_last = 0
@@ -638,7 +643,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     # acceleration (see nidec_set_speed_governed), so no longitudinal learner may read the
     # response there. The gas channel has always been protected here; the CR-V showed the
     # speed channel needs it too.
-    set_speed_governed = nidec_set_speed_governed(CS.out.vEgo, CS.out.cruiseState.speed)
+    set_speed_governed = nidec_set_speed_governed(CS.out.vEgo, governing_set_speed(CS.out.cruiseState.speed, hud_control.setSpeed))
 
     # wind brake from air resistance decel at high speed
     wind_brake = np.interp(CS.out.vEgo, [0.0, 2.3, 35.0], [0.001, 0.002, 0.15]) * self.windfactor # not in m/s2 units
@@ -1273,6 +1278,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
           self.last_applied_brake = targetaccel
           self.accel = float(np.clip(targetaccel, self.params.BOSCH_ACCEL_MIN, self.params.BOSCH_ACCEL_MAX))
           gas_pedal_force = targetaccel + wind_brake_ms2 * self.windfactor + hill_brake + self.gasalpha
+          self.insight_coast_parts = (targetaccel, wind_brake_ms2 * self.windfactor, hill_brake, self.gasalpha)
 
           # live-learn gas pedal adjustments when openpilot is controlling gas
           if (actuators.longControlState == LongCtrlState.pid) and (not CS.out.gasPressed):
@@ -1321,6 +1327,17 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
           # CAN FD: never overlap the stock radar's own ACC_CONTROL stream; ours starts within a few
           # frames of the radar going silent (see the deferred radar disable above)
           acc_available = not (self.CP.flags & HondaFlags.BOSCH_CANFD and CS.stock_acc_alive)
+          # Insight: brake request hysteresis (held between -0.12 and -0.02); reset whenever long is not active.
+          # None keeps the legacy gas_pedal_force < 0 rule for every other car.
+          insight_braking = None
+          if self.CP.carFingerprint == CAR.HONDA_INSIGHT:
+            self.insight_braking = update_insight_braking(self.insight_braking, gas_pedal_force, bool(CC.longActive))
+            insight_braking = self.insight_braking
+            coast_msg = self.insight_coast_log.update(self.frame, CC.longActive, insight_braking, gas_pedal_force, CS.out.vEgo,
+                                                      governing_set_speed(CS.out.cruiseState.speed, hud_control.setSpeed),
+                                                      self.insight_coast_parts)
+            if coast_msg is not None:
+              carlog.info(coast_msg)
           if acc_available and (not self.insight_gas_offset or self.insight_gas_offset_panda_ready):
             # lowspeed_source is the Insight's last ENGINE_DATA.XMISSION_SPEED, also checked by Panda.
             use_offset = (self.insight_gas_offset and self.insight_gas_offset_panda_authority and actuators.longControlState == LongCtrlState.pid
@@ -1328,7 +1345,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
                           and not CS.out.gasPressed and not CS.out.brakePressed and not CS.out.stockAeb
                           and not CS.out.brakeHoldActive and not CS.out.parkingBrake)
             can_sends.extend(hondacan.create_acc_commands(self.packer, self.CAN, CC.enabled, CC.longActive, self.accel, self.gas,
-                                                          self.stopping_counter, self.CP, gas_pedal_force, insight_gas_offset=use_offset))
+                                                          self.stopping_counter, self.CP, gas_pedal_force, insight_gas_offset=use_offset,
+                                                          braking=insight_braking))
         elif not (self.CP_SP.flags & HondaFlagsSP.STOCK_LONGITUDINAL):
           apply_brake = np.clip(self.brake_last - wind_brake, 0.0, 1.0)
           if (apply_brake > 0) and (actuators.longControlState == LongCtrlState.pid) and (CS.out.vEgo > 1e-5) and (not CS.out.stockAeb):

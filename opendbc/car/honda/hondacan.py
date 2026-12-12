@@ -76,13 +76,16 @@ def create_brake_command(packer, CAN, apply_brake, pump_on, pcm_override, pcm_ca
   return packer.make_can_msg("BRAKE_COMMAND", CAN.pt, values)
 
 
-def create_acc_commands(packer, CAN, enabled, active, accel, gas, stopping_counter, CP, gas_force, *, insight_gas_offset=False):
+def create_acc_commands(packer, CAN, enabled, active, accel, gas, stopping_counter, CP, gas_force, *, insight_gas_offset=False, braking=None):
   commands = []
 
   control_on = 5 if enabled else 0
-  gas_command = gas if active and gas_force > 0 else -30000
+  # braking=None: legacy rule (brake whenever gas_force < 0). Given, it is the caller's hysteresis state and
+  # gas is never sent while it is held.
+  hold_brake = braking is not None and bool(braking) and active
+  gas_command = gas if active and gas_force > 0 and not hold_brake else -30000
   accel_command = accel if active else 0
-  braking = 1 if active and gas_force < 0 else 0
+  braking = (1 if hold_brake else 0) if braking is not None else (1 if active and gas_force < 0 else 0)
   standstill = 1 if active and stopping_counter > 0 else 0
   standstill_release = 1 if active and stopping_counter == 0 else 0
 
