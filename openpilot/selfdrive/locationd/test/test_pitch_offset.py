@@ -1,5 +1,6 @@
 import math
 import random
+from types import SimpleNamespace
 
 import pytest
 
@@ -182,3 +183,52 @@ def test_params_that_raise_do_not_break():
 
   assert load_pitch_offset(Boom()) == 0.0
   save_pitch_offset(Boom(), 0.01)
+
+
+class MotionSamples(dict):
+  def __init__(self, second):
+    super().__init__(carState=SimpleNamespace(canValid=True, vEgo=25.),
+                     deviceMotion=SimpleNamespace(orientationNED=SimpleNamespace(valid=True), inputsOK=True, sensorsOK=True, posenetOK=True),
+                     gpsLocation=SimpleNamespace(hasFix=True, altitude=100., verticalAccuracy=1.))
+    self.logMonoTime = dict.fromkeys([*self, 'selfdriveState', 'extrinsicsCalibration'], (100 + second) * 1_000_000_000)
+    self.valid = dict.fromkeys(self.logMonoTime, True)
+    self.updated = {'gpsLocation': True}
+
+  def all_checks(self, keys):
+    return all(self.valid[key] for key in keys)
+
+
+@pytest.mark.parametrize('fault', ['deviceMotion', 'carState', 'extrinsicsCalibration', 'orientation', 'inputsOK',
+                                  'sensorsOK', 'posenetOK', 'canValid', 'speed', 'pitch', 'calibration'])
+def test_invalid_motion_between_fixes_discards_window_only(fault):
+  learner = PitchOffsetLearner(-.01)
+  for second in (0, 1):
+    learner.update_from_motion(MotionSamples(second), 'gpsLocation', -.02, True)
+  sm = MotionSamples(1)
+  sm.updated['gpsLocation'] = False
+  if fault in ('deviceMotion', 'carState', 'extrinsicsCalibration'):
+    sm.valid[fault] = False
+  elif fault == 'orientation':
+    sm['deviceMotion'].orientationNED.valid = False
+  elif fault in ('inputsOK', 'sensorsOK', 'posenetOK'):
+    setattr(sm['deviceMotion'], fault, False)
+  elif fault == 'canValid':
+    sm['carState'].canValid = False
+  elif fault == 'speed':
+    sm['carState'].vEgo = math.nan
+  learner.update_from_motion(sm, 'gpsLocation', math.inf if fault == 'pitch' else -.02, fault != 'calibration')
+  learner.update_from_motion(MotionSamples(2), 'gpsLocation', -.02, True)
+  assert learner.windows_used == 0 and learner.offset == -.01
+  for second in (3, 4):
+    learner.update_from_motion(MotionSamples(second), 'gpsLocation', -.02, True)
+  assert learner.windows_used == 1 and learner.offset < -.01
+
+
+@pytest.mark.parametrize('service', ['deviceMotion', 'carState', 'extrinsicsCalibration', 'gpsLocation'])
+def test_stale_motion_cannot_teach_from_a_valid_fix(service):
+  learner = PitchOffsetLearner(-.01)
+  for second in range(8):
+    sm = MotionSamples(second)
+    sm.logMonoTime[service] -= 2_000_000_000
+    learner.update_from_motion(sm, 'gpsLocation', -.02, True)
+  assert learner.windows_used == 0 and learner.offset == -.01

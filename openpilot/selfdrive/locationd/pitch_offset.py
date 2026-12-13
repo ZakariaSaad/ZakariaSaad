@@ -15,6 +15,8 @@ MAX_GRADE = 0.15                # |grade| above this: window rejected as an outl
 MAX_RESIDUAL = 0.05             # |tan(pitch) - grade| above this: window rejected as an outlier
 NOISE_GATE_SIGMAS = 2.0         # residual gate is widened by this many sigma of the altitude noise implied by vAcc and window length
 MIN_SAMPLES = 3
+MAX_MOTION_AGE_NS = 150_000_000  # three 20 Hz device motion periods
+MAX_CALIBRATION_AGE_NS = 1_000_000_000  # four 4 Hz calibration periods
 SAVE_PERIOD = 60.0              # s, minimum interval between persisted writes
 
 
@@ -65,6 +67,26 @@ class PitchOffsetLearner:
     self._vacc_max = 0.0
     self._start_t = 0.0
     self._samples: list[tuple[float, float, float]] = []  # (s, altitude, pitch)
+
+  def update_from_motion(self, sm, gps_service: str, pitch: float | None, calibrated: bool) -> None:
+    # A valid GNSS fix alone cannot validate the cached pose or speed.
+    # Drop a partial window even if motion goes bad between fixes.
+    motion, car = sm['deviceMotion'], sm['carState']
+    times = sm.logMonoTime
+    now = times['selfdriveState']
+    if not (calibrated and pitch is not None and math.isfinite(pitch) and car.canValid and math.isfinite(car.vEgo)
+            and sm.all_checks(['deviceMotion', 'carState', 'extrinsicsCalibration'])
+            and motion.orientationNED.valid and motion.inputsOK and motion.sensorsOK and motion.posenetOK
+            and abs(times['deviceMotion'] - now) <= MAX_MOTION_AGE_NS and abs(times['carState'] - now) <= MAX_MOTION_AGE_NS
+            and abs(times['extrinsicsCalibration'] - now) <= MAX_CALIBRATION_AGE_NS):
+      self._reset_window()
+      return
+    if sm.updated[gps_service]:
+      gps = sm[gps_service]
+      fix = times[gps_service]
+      aligned = all(abs(fix - times[key]) <= MAX_MOTION_AGE_NS for key in ('deviceMotion', 'carState', 'selfdriveState'))
+      self.update(fix * 1e-9, pitch, float(car.vEgo), bool(aligned and sm.valid[gps_service] and gps.hasFix),
+                  float(gps.altitude), float(gps.verticalAccuracy))
 
   def update(self, t: float, pitch: float, v_ego: float, gps_valid: bool, altitude: float, vertical_accuracy: float) -> float:
     finite = all(math.isfinite(x) for x in (t, pitch, v_ego, altitude, vertical_accuracy))
