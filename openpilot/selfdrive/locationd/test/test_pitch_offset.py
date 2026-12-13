@@ -100,14 +100,36 @@ def test_sustained_real_climb_learns_nothing():
   assert abs(learner.offset) < 0.002
 
 
-def test_gap_in_samples_discards_window():
+def test_one_hz_gps_with_jitter_converges():
+  rng = random.Random(5)
   learner = PitchOffsetLearner()
-  t = 0.0
+  b, v, alt, t = -0.014, 22.0, 100.0, 0.0
+  while t < 2 * 3600:
+    g = grade_profile(t)
+    pitch = math.atan(g) + b + rng.gauss(0.0, 0.004)
+    learner.update(t, pitch, v, True, alt + rng.gauss(0.0, 0.15), 1.5)
+    step = 1.0 + rng.uniform(-0.15, 0.15)  # nominal 1 Hz, +-0.15 s timing jitter
+    alt += v * step * g / math.sqrt(1 + g * g)
+    t += step
+  assert learner.windows_used > 500
+  assert abs(learner.offset - b) < 0.002
+
+
+def test_single_gap_resets_only_that_window():
+  b = -0.014
+  learner = PitchOffsetLearner()
+  _, t = drive(learner, 1.0, b)
+  used = learner.windows_used
+  # one 3 s gap (> MAX_DT) mid-drive: only the window in progress is lost
+  _, t = drive(learner, 0.01, b, t0=t + 3.0, seed=7)
+  _, t = drive(learner, 1.0, b, t0=t, seed=8)
+  assert learner.windows_used > used + 1000
+  assert abs(learner.offset - b) < 0.002
+  # and a stream where every gap is 3 s learns nothing
+  stale = PitchOffsetLearner()
   for i in range(2000):
-    # 1.5 s between samples: every window is discarded, nothing is learned
-    learner.update(t, -0.02, 20.0, True, 100.0, 1.0)
-    t += 1.5
-  assert learner.offset == 0.0 and learner.windows_used == 0
+    stale.update(3.0 * i, -0.02, 20.0, True, 100.0, 1.0)
+  assert stale.offset == 0.0 and stale.windows_used == 0
 
 
 @pytest.mark.parametrize("stored", [0.5, -0.031, float("nan"), float("inf"), "garbage", b"\xff\x00", None, [1]])

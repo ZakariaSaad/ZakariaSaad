@@ -5,7 +5,9 @@ PITCH_OFFSET_LIMIT = 0.03       # rad, clamp on the learned offset (and bound on
 WINDOW_DISTANCE = 50.0          # m of travel per learning window
 TIME_CONSTANT = 1800.0          # s, first-order low-pass on the per-window residual
 MIN_SPEED = 3.0                 # m/s, below this the window is discarded
-MAX_DT = 1.0                    # s, a longer gap between samples discards the window
+# update() is called once per GNSS fix, so the learner expects 1-10 Hz GPS (gpsLocation 1 Hz ... gpsLocationExternal 10 Hz).
+# MAX_DT must exceed the slowest expected tick interval plus jitter, or every window resets and nothing is ever learned.
+MAX_DT = 2.5                    # s, a longer gap between samples discards the window
 MAX_VERTICAL_ACCURACY = 3.0     # m, GNSS vertical accuracy at or above this discards the window
 MAX_GRADE = 0.15                # |grade| above this: window rejected as an outlier
 MAX_RESIDUAL = 0.05             # |tan(pitch) - grade| above this: window rejected as an outlier
