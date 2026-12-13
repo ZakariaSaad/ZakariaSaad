@@ -315,3 +315,37 @@ def test_one_long_window_cannot_establish_confidence():
     observer.update(sm.tick(i), -0.014, True)
   assert observer.learner.windows_used == 1
   assert not observer.valid
+
+
+@pytest.mark.parametrize("delta_ns", [0, -50_000_000])
+def test_replayed_fix_cannot_reactivate_correction(delta_ns):
+  observer, sm = trained(FakeParams()), Messages()
+  observer.update(sm.tick(480), -0.014, True)
+  assert observer.valid
+  previous = observer.learner.offset
+  sm['carState'].canValid = False
+  observer.update(sm, -0.014, True)
+  assert not observer.valid
+  sm['carState'].canValid = True
+  sm.logMonoTime['gpsLocationExternal'] += delta_ns
+  observer.update(sm, -0.014, True)
+  assert not observer.valid and observer.learner.offset == previous
+  assert not observer.learner._samples
+  observer.update(sm.tick(481), -0.014, True)
+  assert observer.valid and observer.learner.offset == previous
+
+
+def test_correction_stays_valid_between_fixes_then_expires():
+  observer, sm = trained(FakeParams()), Messages()
+  observer.update(sm.tick(480), -0.014, True)
+  fix = sm.logMonoTime['gpsLocationExternal']
+  sm.updated['gpsLocationExternal'] = False
+  sm['gpsLocation'].hasFix = False
+  for i in (481, 482):
+    sm.tick(i)
+    sm.logMonoTime['gpsLocationExternal'] = fix
+    observer.update(sm, -0.014, True)
+    assert observer.valid == (i == 481)
+  sm.updated['gpsLocationExternal'] = True
+  observer.update(sm.tick(483), -0.014, True)
+  assert observer.valid

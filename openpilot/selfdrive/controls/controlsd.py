@@ -51,9 +51,9 @@ class Controls(ControlsExt):
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP, self.CP_SP)
 
-    observe_coast = self.CP.carFingerprint == CAR.HONDA_INSIGHT and self.CP.openpilotLongitudinalControl
-    self.insight_pitch = InsightPitch(self.params, self.CP.carVin) if observe_coast else None
-    gps = GPS_SERVICES if observe_coast else []
+    use_insight_pitch = self.CP.carFingerprint == CAR.HONDA_INSIGHT and self.CP.openpilotLongitudinalControl
+    self.insight_pitch = InsightPitch(self.params, self.CP.carVin) if use_insight_pitch else None
+    gps = GPS_SERVICES if use_insight_pitch else []
     self.sm = messaging.SubMaster(['lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState',
                                    'extrinsicsCalibration', 'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput',
                                    'driverMonitoringState', 'onroadEvents', 'driverAssistance'] + self.sm_services_ext + gps,
@@ -221,8 +221,8 @@ class Controls(ControlsExt):
       CC.orientationNED = self.calibrated_pose.orientation.xyz.tolist()
       CC.angularVelocity = self.calibrated_pose.angular_velocity.xyz.tolist()
 
-    # GNSS only informs the independent coast estimate. Never change the pose
-    # used by the longitudinal controller or any other orientation consumer.
+    # The Insight controller applies this correction once in its longitudinal
+    # force calculation. Keep the shared pose unchanged for every consumer.
     if self.insight_pitch is not None:
       pitch = float(self.calibrated_pose.orientation.xyz[1]) if self.calibrated_pose is not None else None
       self.insight_pitch.update(self.sm, pitch, self.pose_calibrator.calib_valid)

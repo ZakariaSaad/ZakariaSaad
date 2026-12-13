@@ -1,4 +1,4 @@
-"""Insight coast diagnostics. GNSS altitude estimator adapted from ZakariaSaad/ZakariaSaad#7."""
+"""Insight longitudinal pitch correction. GNSS altitude estimator adapted from ZakariaSaad/ZakariaSaad#7."""
 import hashlib
 import math
 
@@ -119,6 +119,7 @@ class InsightPitch:
     self.vehicle = hashlib.sha256(vin.encode()).hexdigest() if len(vin) == 17 and vin != '0' * 17 else None
     self.anchor: float | None = None
     self.source: tuple[str, str] | None = None
+    self._last_fix_ns: int | None = None
     self._fresh_fix = False
     self.learner = PitchOffsetLearner()
     self.valid = False
@@ -189,10 +190,17 @@ class InsightPitch:
       if source != self.source:
         self.learner.reset_window()
         self.source = source
+        self._last_fix_ns = None
         self._fresh_fix = False
       if sm.updated[service]:
-        self._fresh_fix = all(abs(t[service] - t[key]) <= 150_000_000 for key in ('deviceMotion', 'carState', 'selfdriveState'))
-        self.learner.update(t[service] * 1e-9, pitch, car.vEgo, self._fresh_fix, gps.altitude, gps.verticalAccuracy)
+        # A repeated or out-of-order message can still be within the age
+        # limit. Do not let it revive a previously valid correction.
+        fix_ns = t[service]
+        newer = self._last_fix_ns is None or fix_ns > self._last_fix_ns
+        self._fresh_fix = newer and all(abs(fix_ns - t[key]) <= 150_000_000 for key in ('deviceMotion', 'carState', 'selfdriveState'))
+        if self._fresh_fix:
+          self._last_fix_ns = fix_ns
+        self.learner.update(fix_ns * 1e-9, pitch, car.vEgo, self._fresh_fix, gps.altitude, gps.verticalAccuracy)
       break
     else:
       self.learner.reset_window()
