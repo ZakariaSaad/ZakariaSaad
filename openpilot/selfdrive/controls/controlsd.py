@@ -12,7 +12,7 @@ from openpilot.common.realtime import config_realtime_process, DT_CTRL, Priority
 from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
-from opendbc.car.honda.values import CAR, insight_atm_image
+from opendbc.car.honda.values import insight_atm_image
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
@@ -24,7 +24,8 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
-from openpilot.selfdrive.locationd.pitch_offset import GPS_SERVICES, InsightPitch
+from openpilot.selfdrive.locationd.pitch_offset import (PitchOffsetLearner, SAVE_PERIOD as PITCH_OFFSET_SAVE_PERIOD,
+                                                         load_pitch_offset, save_pitch_offset)
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.latcontrol_fw import LatControlFirmware
@@ -35,6 +36,8 @@ from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.atm_settings import s
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
+
+GPS_SERVICES = ['gpsLocationExternal', 'gpsLocation']
 
 ACTUATOR_FIELDS = tuple(car.CarControl.Actuators.schema.fields.keys())
 
@@ -51,13 +54,13 @@ class Controls(ControlsExt):
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP, self.CP_SP)
 
-    use_insight_pitch = self.CP.carFingerprint == CAR.HONDA_INSIGHT and self.CP.openpilotLongitudinalControl
-    self.insight_pitch = InsightPitch(self.params, self.CP.carVin) if use_insight_pitch else None
-    gps = GPS_SERVICES if use_insight_pitch else []
     self.sm = messaging.SubMaster(['lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState',
                                    'extrinsicsCalibration', 'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput',
-                                   'driverMonitoringState', 'onroadEvents', 'driverAssistance'] + self.sm_services_ext + gps,
-                                  poll='selfdriveState', ignore_alive=gps, ignore_avg_freq=gps, ignore_valid=gps)
+                                   'driverMonitoringState', 'onroadEvents', 'driverAssistance',
+                                   'gpsLocationExternal', 'gpsLocation'] + self.sm_services_ext,
+                                  poll='selfdriveState',
+                                  # GNSS only feeds the pitch offset learner: missing or slow GPS must never alert or block engagement
+                                  ignore_alive=GPS_SERVICES, ignore_avg_freq=GPS_SERVICES, ignore_valid=GPS_SERVICES)
     self.pm = messaging.PubMaster(['carControl', 'controlsState'] + self.pm_services_ext)
 
     self.steer_limited_by_safety = False
@@ -66,6 +69,10 @@ class Controls(ControlsExt):
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
+    # Learns the slow accelerometer pitch bias against the GNSS altitude slope; applied only to CC.orientationNED
+    self.pitch_offset_learner = PitchOffsetLearner(load_pitch_offset(self.params))
+    self.pitch_offset_last_save = time.monotonic()
+    self.pitch_offset_last_saved = self.pitch_offset_learner.offset
 
     self.LoC = LongControl(self.CP, self.CP_SP)
     self.VM = VehicleModel(self.CP)
@@ -96,6 +103,21 @@ class Controls(ControlsExt):
     if self.sm.updated["deviceMotion"]:
       device_motion = Pose.from_device_motion(self.sm['deviceMotion'])
       self.calibrated_pose = self.pose_calibrator.build_calibrated_pose(device_motion)
+    self.update_pitch_offset()
+
+  def update_pitch_offset(self):
+    # external receiver (10 Hz) when it is alive, otherwise the internal one (1 Hz); never both
+    gps_service = 'gpsLocationExternal' if self.sm.alive['gpsLocationExternal'] else 'gpsLocation'
+    pitch = float(self.calibrated_pose.orientation.xyz[1]) if self.calibrated_pose is not None else None
+    self.pitch_offset_learner.update_from_motion(self.sm, gps_service, pitch, self.pose_calibrator.calib_valid)
+    self.save_pitch_offset()
+
+  def save_pitch_offset(self, force=False):
+    now = time.monotonic()
+    offset = self.pitch_offset_learner.offset
+    if offset != self.pitch_offset_last_saved and (force or now - self.pitch_offset_last_save >= PITCH_OFFSET_SAVE_PERIOD):
+      save_pitch_offset(self.params, offset)
+      self.pitch_offset_last_save, self.pitch_offset_last_saved = now, offset
 
   def state_control(self):
     CS = self.sm['carState']
@@ -218,18 +240,10 @@ class Controls(ControlsExt):
     # Only calibrated (car) frame is relevant for the carcontroller
     CC.currentCurvature = self.curvature
     if self.calibrated_pose is not None:
-      CC.orientationNED = self.calibrated_pose.orientation.xyz.tolist()
+      orientation_ned = self.calibrated_pose.orientation.xyz.tolist()
+      orientation_ned[1] -= self.pitch_offset_learner.offset  # roll and yaw untouched
+      CC.orientationNED = orientation_ned
       CC.angularVelocity = self.calibrated_pose.angular_velocity.xyz.tolist()
-
-    # The Insight controller applies this correction once in its longitudinal
-    # force calculation. Keep the shared pose unchanged for every consumer.
-    if self.insight_pitch is not None:
-      pitch = float(self.calibrated_pose.orientation.xyz[1]) if self.calibrated_pose is not None else None
-      self.insight_pitch.update(self.sm, pitch, self.pose_calibrator.calib_valid)
-      CC.insightPitchOffset = self.insight_pitch.learner.offset
-      CC.insightPitchValid = self.insight_pitch.valid
-      if self.sm.frame % 100 == 0:
-        self.insight_pitch.save(time.monotonic())
 
     CC.cruiseControl.override = CC.enabled and not CC.longActive and (self.CP.openpilotLongitudinalControl or not self.CP_SP.pcmCruiseSpeed)
     CC.cruiseControl.cancel = CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise)
@@ -300,23 +314,22 @@ class Controls(ControlsExt):
 
   def run(self):
     rk = Ratekeeper(100, print_delay_threshold=None)
-    while True:
-      self.update()
-      CC, lac_log = self.state_control()
-      self.publish(CC, lac_log)
-      self.get_params_sp(self.sm)
-      self.run_ext(self.sm, self.pm)
-      rk.monitor_time()
+    try:
+      while True:
+        self.update()
+        CC, lac_log = self.state_control()
+        self.publish(CC, lac_log)
+        self.get_params_sp(self.sm)
+        self.run_ext(self.sm, self.pm)
+        rk.monitor_time()
+    finally:
+      self.save_pitch_offset(force=True)
 
 
 def main():
   config_realtime_process(4, Priority.CTRL_HIGH)
   controls = Controls()
-  try:
-    controls.run()
-  finally:
-    if controls.insight_pitch is not None:
-      controls.insight_pitch.save(time.monotonic(), force=True)
+  controls.run()
 
 
 if __name__ == "__main__":

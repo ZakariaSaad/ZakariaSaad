@@ -1,11 +1,11 @@
 import math
 import random
-from types import SimpleNamespace as NS
+from types import SimpleNamespace
 
 import pytest
 
-from openpilot.selfdrive.locationd.pitch_offset import (GPS_SERVICES, PITCH_OFFSET_KEY, PITCH_OFFSET_LIMIT,
-                                                        InsightPitch, PitchOffsetLearner)
+from openpilot.selfdrive.locationd.pitch_offset import (PITCH_OFFSET_KEY, PITCH_OFFSET_LIMIT, PitchOffsetLearner,
+                                                        load_pitch_offset, save_pitch_offset)
 
 G = 9.81
 
@@ -160,192 +160,75 @@ def test_single_gap_resets_only_that_window():
   assert stale.offset == 0.0 and stale.windows_used == 0
 
 
-VIN = 'A' * 17
+@pytest.mark.parametrize("stored", [0.5, -0.031, float("nan"), float("inf"), "garbage", b"\xff\x00", None, [1]])
+def test_out_of_range_or_corrupt_stored_value_falls_back_to_zero(stored):
+  assert load_pitch_offset(FakeParams(stored)) == 0.0
+  assert PitchOffsetLearner(initial_offset=stored if isinstance(stored, float) else 0.0).offset == 0.0
 
 
-class Messages(dict):
-  def __init__(self):
-    super().__init__(carState=NS(vEgo=20., canValid=True), extrinsicsCalibration=NS(rpyCalib=[0., 0., 0.]),
-                     deviceMotion=NS(orientationNED=NS(valid=True), inputsOK=True, sensorsOK=True, posenetOK=True))
-    for gps in GPS_SERVICES:
-      self[gps] = NS(hasFix=True, source=gps, altitude=100., verticalAccuracy=1.)
-    self.updated = dict.fromkeys(self, True)
-    self.alive = dict.fromkeys(self, True)
-    self.valid = dict.fromkeys(self, True)
-    self.tick(0)
-
-  def tick(self, i):
-    self.logMonoTime = dict.fromkeys([*self, 'selfdriveState'], (100 + i) * 1_000_000_000)
-    return self
-
-  def all_checks(self, keys):
-    return all(self.alive[k] and self.valid[k] for k in keys)
+def test_valid_stored_value_roundtrip():
+  p = FakeParams()
+  save_pitch_offset(p, -0.0123)
+  assert load_pitch_offset(p) == pytest.approx(-0.0123)
+  assert PitchOffsetLearner(load_pitch_offset(p)).offset == pytest.approx(-0.0123)
 
 
-def trained(params):
-  observer, sm = InsightPitch(params, VIN), Messages()
-  for i in range(480):
-    observer.update(sm.tick(i), -0.014, True)
-  assert observer.valid and abs(observer.learner.offset + 0.014) < .002
-  return observer
-
-
-@pytest.mark.parametrize("stored", [0.5, -0.031, float("nan"), float("inf"), "garbage", None, [1], True, 10**500])
-def test_bad_offset_starts_cold(stored):
-  params = FakeParams()
-  trained(params).save(100)
-  params.store[PITCH_OFFSET_KEY]['offset'] = stored
-  observer = InsightPitch(params, VIN)
-  observer.update(Messages(), -0.01, True)
-  assert not observer.valid and observer.learner.offset == 0.
-
-
-def test_restore_checks_identity_and_mount():
-  params = FakeParams()
-  assert trained(params).save(100)
-  assert VIN not in str(params.store)
-  sm = Messages()
-  for vin in ('', '0' * 17, 'B' * 17):
-    other = InsightPitch(params, vin)
-    other.update(sm, 0., True)
-    assert other.learner.offset == 0. and not other.valid
-  restored = InsightPitch(params, VIN)
-  restored.update(sm, 0., True)
-  assert restored.valid and restored.learner.offset < -0.01
-  sm['extrinsicsCalibration'].rpyCalib[1] = 0.006
-  restored.update(sm.tick(1), 0., True)
-  assert restored.valid
-  sm['extrinsicsCalibration'].rpyCalib[1] = 0.012
-  restored.update(sm.tick(2), 0., True)
-  assert restored.learner.offset == 0. and not restored.valid
-  assert restored.save(200) and params.store[PITCH_OFFSET_KEY] == {}
-
-
-def test_recalibrating_invalidates_pending_restore():
-  params = FakeParams()
-  trained(params).save(100)
-  observer, sm = InsightPitch(params, VIN), Messages()
-  observer.update(sm, 0., False)
-  observer.update(sm.tick(1), 0., True)
-  assert not observer.valid and observer.learner.accepted == 0
-  assert observer.save(200) and params.store[PITCH_OFFSET_KEY] == {}
-
-
-def test_failed_write_is_retried():
-  class Unavailable(FakeParams):
-    attempts = 0
+def test_params_that_raise_do_not_break():
+  class Boom:
+    def get(self, key):
+      raise RuntimeError("boom")
 
     def put(self, key, value):
-      self.attempts += 1
-      if self.attempts == 1:
-        raise OSError
-      super().put(key, value)
+      raise RuntimeError("boom")
 
-  params = Unavailable()
-  observer = trained(params)
-  assert not observer.save(100)
-  assert not observer.save(110) and params.attempts == 1
-  assert observer.save(161) and params.attempts == 2
-  assert not observer.save(162, force=True)
+  assert load_pitch_offset(Boom()) == 0.0
+  save_pitch_offset(Boom(), 0.01)
 
 
-def test_no_identifiable_car_keeps_learning_in_memory():
-  params, sm = FakeParams(), Messages()
-  observer = InsightPitch(params, '0' * 17)
-  for i in range(300):
-    observer.update(sm.tick(i), -0.01, True)
-  assert observer.valid and not observer.save(301, force=True) and not params.store
+class MotionSamples(dict):
+  def __init__(self, second):
+    super().__init__(carState=SimpleNamespace(canValid=True, vEgo=25.),
+                     deviceMotion=SimpleNamespace(orientationNED=SimpleNamespace(valid=True), inputsOK=True, sensorsOK=True, posenetOK=True),
+                     gpsLocation=SimpleNamespace(hasFix=True, altitude=100., verticalAccuracy=1.))
+    self.logMonoTime = dict.fromkeys([*self, 'selfdriveState', 'extrinsicsCalibration'], (100 + second) * 1_000_000_000)
+    self.valid = dict.fromkeys(self.logMonoTime, True)
+    self.updated = {'gpsLocation': True}
+
+  def all_checks(self, keys):
+    return all(self.valid[key] for key in keys)
 
 
-@pytest.mark.parametrize('key', ['deviceMotion', 'extrinsicsCalibration', 'carState'])
-def test_bad_or_stale_motion_rejected(key):
-  observer, sm = InsightPitch(FakeParams(), VIN), Messages()
-  for i in range(20):
-    sm.tick(i)
-    sm.valid[key] = i >= 10
-    if i >= 10:
-      sm.logMonoTime[key] -= 2_000_000_000
-    observer.update(sm, -0.01, True)
-  assert not observer.valid and observer.learner.windows_used == 0
+@pytest.mark.parametrize('fault', ['deviceMotion', 'carState', 'extrinsicsCalibration', 'orientation', 'inputsOK',
+                                  'sensorsOK', 'posenetOK', 'canValid', 'speed', 'pitch', 'calibration'])
+def test_invalid_motion_between_fixes_discards_window_only(fault):
+  learner = PitchOffsetLearner(-.01)
+  for second in (0, 1):
+    learner.update_from_motion(MotionSamples(second), 'gpsLocation', -.02, True)
+  sm = MotionSamples(1)
+  sm.updated['gpsLocation'] = False
+  if fault in ('deviceMotion', 'carState', 'extrinsicsCalibration'):
+    sm.valid[fault] = False
+  elif fault == 'orientation':
+    sm['deviceMotion'].orientationNED.valid = False
+  elif fault in ('inputsOK', 'sensorsOK', 'posenetOK'):
+    setattr(sm['deviceMotion'], fault, False)
+  elif fault == 'canValid':
+    sm['carState'].canValid = False
+  elif fault == 'speed':
+    sm['carState'].vEgo = math.nan
+  learner.update_from_motion(sm, 'gpsLocation', math.inf if fault == 'pitch' else -.02, fault != 'calibration')
+  learner.update_from_motion(MotionSamples(2), 'gpsLocation', -.02, True)
+  assert learner.windows_used == 0 and learner.offset == -.01
+  for second in (3, 4):
+    learner.update_from_motion(MotionSamples(second), 'gpsLocation', -.02, True)
+  assert learner.windows_used == 1 and learner.offset < -.01
 
 
-def test_receiver_switch_and_gps_loss():
-  observer, sm = InsightPitch(FakeParams(), VIN), Messages()
-  for i in range(3):
-    observer.update(sm.tick(i), -0.01, True)
-  sm.alive[GPS_SERVICES[0]] = False
-  sm[GPS_SERVICES[1]].altitude += 3
-  observer.update(sm.tick(3), -0.01, True)
-  assert observer.learner.windows_used == 0
-  for i in range(4, 400):
-    observer.update(sm.tick(i), -0.01, True)
-  assert observer.valid
-  held = observer.learner.offset
-  sm[GPS_SERVICES[1]].hasFix = False
-  observer.update(sm.tick(400), -0.01, True)
-  assert not observer.valid and observer.learner.offset == held
-
-
-def test_invalid_accuracy_or_pitch_discards_window():
-  learner = PitchOffsetLearner()
-  for i in range(20):
-    learner.update(i, float('nan') if i % 2 else 0., 20., True, 0., 1. if i % 2 else 0.)
-  assert learner.windows_used == 0
-
-
-def test_invalid_fix_stays_invalid_until_fresh_replacement():
-  observer, sm = trained(FakeParams()), Messages()
-  sm.tick(481)
-  sm.logMonoTime['gpsLocationExternal'] -= 600_000_000
-  observer.update(sm, -0.014, True)
-  assert not observer.valid
-  sm.updated['gpsLocationExternal'] = False
-  observer.update(sm, -0.014, True)
-  assert not observer.valid
-  sm.updated['gpsLocationExternal'] = True
-  observer.update(sm.tick(482), -0.014, True)
-  assert observer.valid
-
-
-def test_one_long_window_cannot_establish_confidence():
-  observer, sm = InsightPitch(FakeParams(), VIN), Messages()
-  sm['carState'].vEgo = 4.
-  sm['gpsLocationExternal'].verticalAccuracy = 14.99
-  for i in range(126):
-    observer.update(sm.tick(i), -0.014, True)
-  assert observer.learner.windows_used == 1
-  assert not observer.valid
-
-
-@pytest.mark.parametrize("delta_ns", [0, -50_000_000])
-def test_replayed_fix_cannot_reactivate_correction(delta_ns):
-  observer, sm = trained(FakeParams()), Messages()
-  observer.update(sm.tick(480), -0.014, True)
-  assert observer.valid
-  previous = observer.learner.offset
-  sm['carState'].canValid = False
-  observer.update(sm, -0.014, True)
-  assert not observer.valid
-  sm['carState'].canValid = True
-  sm.logMonoTime['gpsLocationExternal'] += delta_ns
-  observer.update(sm, -0.014, True)
-  assert not observer.valid and observer.learner.offset == previous
-  assert not observer.learner._samples
-  observer.update(sm.tick(481), -0.014, True)
-  assert observer.valid and observer.learner.offset == previous
-
-
-def test_correction_stays_valid_between_fixes_then_expires():
-  observer, sm = trained(FakeParams()), Messages()
-  observer.update(sm.tick(480), -0.014, True)
-  fix = sm.logMonoTime['gpsLocationExternal']
-  sm.updated['gpsLocationExternal'] = False
-  sm['gpsLocation'].hasFix = False
-  for i in (481, 482):
-    sm.tick(i)
-    sm.logMonoTime['gpsLocationExternal'] = fix
-    observer.update(sm, -0.014, True)
-    assert observer.valid == (i == 481)
-  sm.updated['gpsLocationExternal'] = True
-  observer.update(sm.tick(483), -0.014, True)
-  assert observer.valid
+@pytest.mark.parametrize('service', ['deviceMotion', 'carState', 'extrinsicsCalibration', 'gpsLocation'])
+def test_stale_motion_cannot_teach_from_a_valid_fix(service):
+  learner = PitchOffsetLearner(-.01)
+  for second in range(8):
+    sm = MotionSamples(second)
+    sm.logMonoTime[service] -= 2_000_000_000
+    learner.update_from_motion(sm, 'gpsLocation', -.02, True)
+  assert learner.windows_used == 0 and learner.offset == -.01
