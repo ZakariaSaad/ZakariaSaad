@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import math
+import time
 from numbers import Number
 
 from openpilot.cereal import log
@@ -11,7 +12,7 @@ from openpilot.common.realtime import config_realtime_process, DT_CTRL, Priority
 from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
-from opendbc.car.honda.values import insight_atm_image
+from opendbc.car.honda.values import CAR, insight_atm_image
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
@@ -23,6 +24,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
+from openpilot.selfdrive.locationd.pitch_offset import GPS_SERVICES, InsightPitch
 
 from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.latcontrol_fw import LatControlFirmware
@@ -49,10 +51,13 @@ class Controls(ControlsExt):
 
     self.CI = interfaces[self.CP.carFingerprint](self.CP, self.CP_SP)
 
+    observe_coast = self.CP.carFingerprint == CAR.HONDA_INSIGHT and self.CP.openpilotLongitudinalControl
+    self.insight_pitch = InsightPitch(self.params, self.CP.carVin) if observe_coast else None
+    gps = GPS_SERVICES if observe_coast else []
     self.sm = messaging.SubMaster(['lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState',
                                    'extrinsicsCalibration', 'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput',
-                                   'driverMonitoringState', 'onroadEvents', 'driverAssistance'] + self.sm_services_ext,
-                                  poll='selfdriveState')
+                                   'driverMonitoringState', 'onroadEvents', 'driverAssistance'] + self.sm_services_ext + gps,
+                                  poll='selfdriveState', ignore_alive=gps, ignore_avg_freq=gps, ignore_valid=gps)
     self.pm = messaging.PubMaster(['carControl', 'controlsState'] + self.pm_services_ext)
 
     self.steer_limited_by_safety = False
@@ -216,6 +221,16 @@ class Controls(ControlsExt):
       CC.orientationNED = self.calibrated_pose.orientation.xyz.tolist()
       CC.angularVelocity = self.calibrated_pose.angular_velocity.xyz.tolist()
 
+    # GNSS only informs the independent coast estimate. Never change the pose
+    # used by the longitudinal controller or any other orientation consumer.
+    if self.insight_pitch is not None:
+      pitch = float(self.calibrated_pose.orientation.xyz[1]) if self.calibrated_pose is not None else None
+      self.insight_pitch.update(self.sm, pitch, self.pose_calibrator.calib_valid)
+      CC.insightPitchOffset = self.insight_pitch.learner.offset
+      CC.insightPitchValid = self.insight_pitch.valid
+      if self.sm.frame % 100 == 0:
+        self.insight_pitch.save(time.monotonic())
+
     CC.cruiseControl.override = CC.enabled and not CC.longActive and (self.CP.openpilotLongitudinalControl or not self.CP_SP.pcmCruiseSpeed)
     CC.cruiseControl.cancel = CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise)
     CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and not self.sm['longitudinalPlan'].shouldStop
@@ -297,7 +312,11 @@ class Controls(ControlsExt):
 def main():
   config_realtime_process(4, Priority.CTRL_HIGH)
   controls = Controls()
-  controls.run()
+  try:
+    controls.run()
+  finally:
+    if controls.insight_pitch is not None:
+      controls.insight_pitch.save(time.monotonic(), force=True)
 
 
 if __name__ == "__main__":
