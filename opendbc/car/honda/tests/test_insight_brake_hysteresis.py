@@ -59,9 +59,10 @@ def _wind_controller(tmp_path, monkeypatch, car):
 
 def _run_wind(ci, structs, error, ticks):
   state, _ = ci.update([])
+  state.canValid, state.standstill = True, False
   state.vEgo, state.aEgo = 15., -error
   state.cruiseState.speed = 30.
-  command = structs.CarControl.new_message(longActive=True)
+  command = structs.CarControl.new_message(enabled=True, longActive=True, orientationNED=[0., 0., 0.])
   command.actuators.longControlState = 'pid'
   command.actuators.accel = 0.5
   for _ in range(ticks):
