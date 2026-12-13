@@ -8,9 +8,12 @@ MIN_SPEED = 3.0                 # m/s, below this the window is discarded
 # update() is called once per GNSS fix, so the learner expects 1-10 Hz GPS (gpsLocation 1 Hz ... gpsLocationExternal 10 Hz).
 # MAX_DT must exceed the slowest expected tick interval plus jitter, or every window resets and nothing is ever learned.
 MAX_DT = 2.5                    # s, a longer gap between samples discards the window
-MAX_VERTICAL_ACCURACY = 3.0     # m, GNSS vertical accuracy at or above this discards the window
+MAX_VERTICAL_ACCURACY = 15.0    # m, GNSS vertical accuracy at or above this discards the window
+REFERENCE_VERTICAL_ACCURACY = 1.5  # m, window distance is WINDOW_DISTANCE at or below this vAcc
+MAX_WINDOW_DISTANCE = 500.0     # m, cap on the vAcc-scaled window distance
 MAX_GRADE = 0.15                # |grade| above this: window rejected as an outlier
 MAX_RESIDUAL = 0.05             # |tan(pitch) - grade| above this: window rejected as an outlier
+NOISE_GATE_SIGMAS = 2.0         # residual gate is widened by this many sigma of the altitude noise implied by vAcc and window length
 MIN_SAMPLES = 3
 SAVE_PERIOD = 60.0              # s, minimum interval between persisted writes
 
@@ -59,6 +62,7 @@ class PitchOffsetLearner:
   def _reset_window(self) -> None:
     self._last_t: float | None = None
     self._s = 0.0
+    self._vacc_max = 0.0
     self._start_t = 0.0
     self._samples: list[tuple[float, float, float]] = []  # (s, altitude, pitch)
 
@@ -78,11 +82,17 @@ class PitchOffsetLearner:
       self._s += v_ego * (t - self._last_t)
     self._last_t = t
     self._samples.append((self._s, altitude, pitch))
+    # noisier altitude needs a longer baseline for the same grade noise; a worse sample grows the window, it never resets it
+    self._vacc_max = max(self._vacc_max, vertical_accuracy)
 
-    if self._s >= WINDOW_DISTANCE:
+    if self._s >= self._required_distance():
       self._close_window(t)
       self._reset_window()
     return self._offset
+
+  def _required_distance(self) -> float:
+    d = WINDOW_DISTANCE * max(1.0, self._vacc_max / REFERENCE_VERTICAL_ACCURACY)
+    return min(max(d, WINDOW_DISTANCE), MAX_WINDOW_DISTANCE)
 
   def _close_window(self, t: float) -> None:
     n = len(self._samples)
@@ -91,12 +101,15 @@ class PitchOffsetLearner:
     s0, a0, _ = self._samples[0]
     s1, a1, _ = self._samples[-1]
     ds = s1 - s0
-    if ds < WINDOW_DISTANCE:
+    if ds < self._required_distance():
       return
     grade = (a1 - a0) / ds
     mean_tan_pitch = sum(math.tan(p) for _, _, p in self._samples) / n
     residual = mean_tan_pitch - grade
-    if abs(grade) > MAX_GRADE or abs(residual) > MAX_RESIDUAL:
+    # grade noise from two altitude fixes of accuracy vacc over ds; without this allowance a fixed gate truncates the
+    # noisy-altitude residual distribution and biases the learned offset toward zero
+    residual_gate = MAX_RESIDUAL + NOISE_GATE_SIGMAS * math.sqrt(2.0) * self._vacc_max / ds
+    if abs(grade) > MAX_GRADE or abs(residual) > residual_gate:
       return
     duration = t - self._start_t
     alpha = min(1.0, duration / TIME_CONSTANT)

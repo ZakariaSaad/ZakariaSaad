@@ -72,7 +72,7 @@ def test_invalid_gps_freezes_offset():
 
 def test_poor_vertical_accuracy_freezes_offset():
   learner = PitchOffsetLearner(initial_offset=-0.01)
-  drive(learner, 1.0, -0.025, vacc=3.0)
+  drive(learner, 1.0, -0.025, vacc=15.0)
   assert learner.offset == -0.01
 
 
@@ -113,6 +113,33 @@ def test_one_hz_gps_with_jitter_converges():
     t += step
   assert learner.windows_used > 500
   assert abs(learner.offset - b) < 0.002
+
+
+def test_noisy_altitude_learns_with_scaled_window():
+  rng = random.Random(11)
+  b, v, t, alt_true = 0.0115, 25.0, 0.0, 100.0
+  learner = PitchOffsetLearner()
+  while t < 3 * 3600:
+    g = grade_profile(t)
+    pitch = math.atan(g) + b + rng.gauss(0.0, 0.004)
+    learner.update(t, pitch, v, True, alt_true + rng.gauss(0.0, 8.0), 8.0)
+    alt_true += v * g / math.sqrt(1 + g * g)
+    t += 1.0
+  assert learner.windows_used > 50
+  assert abs(learner.offset - b) < 0.003
+
+
+def test_window_distance_scales_with_worst_vacc_without_reset():
+  learner = PitchOffsetLearner()
+  assert learner._required_distance() == 50.0
+  t = 0.0
+  for vacc in (1.0, 1.0, 6.0):
+    learner.update(t, 0.0, 10.0, True, 100.0, vacc)
+    t += 1.0
+  assert learner._required_distance() == pytest.approx(200.0)  # 50 * 6 / 1.5, same window still open
+  assert len(learner._samples) == 3
+  learner.update(t, 0.0, 10.0, True, 100.0, 15.0 - 1e-6)
+  assert learner._required_distance() == pytest.approx(500.0, abs=0.01)  # the 15 m gate coincides with the 500 m cap
 
 
 def test_single_gap_resets_only_that_window():
