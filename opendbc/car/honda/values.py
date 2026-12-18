@@ -11,6 +11,21 @@ VisualAlert = structs.CarControl.HUDControl.VisualAlert
 GearShifter = structs.CarState.GearShifter
 
 
+ATM_EPS_VERSION = b"39990+TXM+A040\x00\x00"
+
+
+def has_insight_atm_marker(candidate, car_fw) -> bool:
+  return candidate == CAR.HONDA_INSIGHT and any(fw.ecu == "eps" and not fw.logging and b"+" in fw.fwVersion for fw in car_fw)
+
+
+def insight_atm_image(candidate, car_fw) -> bool:
+  """Admission uses every non-logging EPS observation, including its diagnostic address and exact padding."""
+  if candidate != CAR.HONDA_INSIGHT:
+    return False
+  eps = [fw for fw in car_fw if fw.ecu == "eps" and not fw.logging]
+  return bool(eps) and all(fw.address == 0x18DA30F1 and fw.subAddress == 0 and fw.fwVersion == ATM_EPS_VERSION for fw in eps)
+
+
 class CarControllerParams:
   # Allow small margin below -3.5 m/s^2 from ISO 15622:2018 since we
   # perform the closed loop control, and might need some
@@ -41,7 +56,14 @@ class CarControllerParams:
   STEER_GLOBAL_MIN_SPEED = 3 * CV.MPH_TO_MS
 
   def __init__(self, CP):
-    if CP.carFingerprint in (CAR.HONDA_CRV, CAR.HONDA_CRV_EU, CAR.ACURA_RDX):
+    if CP.carFingerprint == CAR.HONDA_INSIGHT:
+      # The Insight has its own Bosch map regardless of other cars initialized in this process.
+      self.BOSCH_GAS_LOOKUP_BP = [0.0, 2.0]
+      self.BOSCH_GAS_LOOKUP_V = [0, 1600]
+
+    if insight_atm_image(CP.carFingerprint, getattr(CP, "carFw", ())):
+      self.STEER_MAX = 3840
+    elif CP.carFingerprint in (CAR.HONDA_CRV, CAR.HONDA_CRV_EU, CAR.ACURA_RDX):
       self.STEER_MAX = 1000  # TODO: determine if there is a dead zone at the top end
     elif CP.carFingerprint in (CAR.ACURA_ILX, CAR.HONDA_CRV_5G, CAR.ACURA_RDX_3G, CAR.ACURA_TLX_2G_MMR, CAR.ACURA_MDX_4G,
                                CAR.ACURA_ADX):
@@ -67,6 +89,8 @@ class HondaSafetyFlags(IntFlag):
   NIDEC_ALT = 4
   RADARLESS = 8
   BOSCH_CANFD = 16
+  INSIGHT_GAS_OFFSET = 256
+  MEPS_ANGLE = 4096
 
 
 class HondaFlags(IntFlag):
@@ -90,6 +114,26 @@ class HondaFlags(IntFlag):
   HAS_BSM = 1024  # blind spot monitoring
   HYBRID = 2048
   BOSCH_TJA_CONTROL = 4096
+  MEPS_ANGLE_MODE = 1 << 24
+  MVL_LONGITUDINAL = 131072  # Live Learning Gas selected at startup.
+
+
+def insight_gas_offset_eligible(CP) -> bool:
+  if (CP.brand != "honda" or CP.carFingerprint != CAR.HONDA_INSIGHT or CP.fingerprintSource == "fixed" or CP.fuzzyFingerprint
+      or not CP.openpilotLongitudinalControl or CP.pcmCruise or CP.dashcamOnly or CP.passive
+      or not CP.flags & HondaFlags.BOSCH or CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_CANFD)
+      or len(CP.safetyConfigs) != 1):
+    return False
+  cfg = CP.safetyConfigs[0]
+  # The two supported Bosch profiles use the standard brake and transmission-speed RX paths.
+  # The Insight ATM geometry is profile 1 (bit 13); torque and angle steering are both supported.
+  base = cfg.safetyParam & ~HondaSafetyFlags.INSIGHT_GAS_OFFSET.value
+  return cfg.safetyModel == "hondaBosch" and base in (HondaSafetyFlags.BOSCH_LONG,
+                                                      HondaSafetyFlags.BOSCH_LONG | HondaSafetyFlags.MEPS_ANGLE | (1 << 13))
+
+
+def insight_gas_offset_enabled(CP) -> bool:
+  return insight_gas_offset_eligible(CP) and bool(CP.safetyConfigs[0].safetyParam & HondaSafetyFlags.INSIGHT_GAS_OFFSET)
 
 
 # Car button codes
@@ -461,7 +505,7 @@ HONDA_ALT_VERSION_RESPONSE = bytes([uds.SERVICE_TYPE.READ_DATA_BY_IDENTIFIER + 0
 
 
 FW_QUERY_CONFIG = FwQueryConfig(
-  fw_version_regex=br"[A-Z0-9]{5}(-|,)[A-Z0-9]{3}(-|,)[A-Z0-9]{4}(\x00){2}$",
+  fw_version_regex=br"(?:[A-Z0-9]{5}(-|,)[A-Z0-9]{3}(-|,)[A-Z0-9]{4}|39990\+TXM\+A040)(\x00){2}$",
   requests=[
     # Currently used to fingerprint
     Request(

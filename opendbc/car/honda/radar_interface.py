@@ -18,7 +18,7 @@ class RadarInterface(RadarInterfaceBase):
     self.radar_wrong_config = False
 
     # Nidec only. With Bosch radar we're only steering for now, so radard gets no points
-    self.rcp = None if CP.radarUnavailable else _create_nidec_can_parser(CP.carFingerprint)
+    self.rcp = None if CP.radarUnavailable or Bus.radar not in DBC[CP.carFingerprint] else _create_nidec_can_parser(CP.carFingerprint)
     self.trigger_msg = 0x445
 
   def _update(self, rcp, updated_messages):

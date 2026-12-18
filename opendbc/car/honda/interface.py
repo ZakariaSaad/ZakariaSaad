@@ -4,7 +4,8 @@ from opendbc.car import get_safety_config, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.honda.hondacan import CanBus
-from opendbc.car.honda.values import CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, HONDA_BOSCH, HONDA_BOSCH_CANFD, HONDA_BOSCH_RADARLESS
+from opendbc.car.honda.values import (CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, HONDA_BOSCH, HONDA_BOSCH_CANFD,
+                                      HONDA_BOSCH_RADARLESS, has_insight_atm_marker, insight_atm_image)
 from opendbc.car.honda.carcontroller import CarController
 from opendbc.car.honda.carstate import CarState
 from opendbc.car.honda.radar_interface import RadarInterface
@@ -85,7 +86,7 @@ class CarInterface(CarInterfaceBase):
     ret.steerActuatorDelay = 0.1
 
     if ret.flags & HondaFlags.BOSCH:
-      ret.longitudinalActuatorDelay = 0.5 # s
+      ret.longitudinalActuatorDelay = 0.25 if candidate == CAR.HONDA_INSIGHT else 0.5
       if ret.flags & HondaFlags.BOSCH_RADARLESS:
         ret.stopAccel = CarControllerParams.BOSCH_ACCEL_MIN  # stock uses -4.0 m/s^2 once stopped but limited by safety model
     else:
@@ -93,10 +94,11 @@ class CarInterface(CarInterfaceBase):
       ret.longitudinalTuning.kiBP = [0., 5., 35.]
       ret.longitudinalTuning.kiV = [1.2, 0.8, 0.5]
 
-    # Disable control if EPS mod detected
-    for fw in car_fw:
-      if fw.ecu == "eps" and b"," in fw.fwVersion:
-        ret.dashcamOnly = True
+    # Admit an ATM-marked Insight only when every non-logging EPS observation identifies its supported image.
+    if has_insight_atm_marker(candidate, car_fw):
+      ret.dashcamOnly |= not insight_atm_image(candidate, car_fw)
+    elif any(fw.ecu == "eps" and b"," in fw.fwVersion for fw in car_fw):
+      ret.dashcamOnly = True
 
     if candidate == CAR.HONDA_CIVIC:
       ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[1.1], [0.33]]
@@ -190,6 +192,8 @@ class CarInterface(CarInterfaceBase):
                                           ret.flags & HondaFlags.BOSCH_CANFD):
       ret.flags |= HondaFlags.BOSCH_ALT_BRAKE.value
 
+    if candidate == CAR.HONDA_INSIGHT and 0x1BE in fingerprint[CAN.pt]:
+      ret.flags |= HondaFlags.BOSCH_ALT_BRAKE.value
     if ret.flags & HondaFlags.BOSCH_ALT_BRAKE:
       ret.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.ALT_BRAKE.value
     if ret.flags & HondaFlags.NIDEC_ALT_SCM_MESSAGES:
@@ -205,6 +209,8 @@ class CarInterface(CarInterfaceBase):
     # to a negative value, so it won't matter. Otherwise, add 0.5 mph margin to not
     # conflict with PCM acc
     ret.autoResumeSng = bool(ret.flags & HondaFlags.BOSCH) or candidate == CAR.HONDA_CIVIC
+    if candidate == CAR.HONDA_INSIGHT and ret.transmissionType == TransmissionType.manual and not ret.openpilotLongitudinalControl:
+      ret.autoResumeSng = False
     if ret.autoResumeSng:
       ret.minEnableSpeed = -1.
     elif candidate == CAR.HONDA_ODYSSEY_TWN:
@@ -222,10 +228,12 @@ class CarInterface(CarInterfaceBase):
                      car_fw: list[structs.CarParams.CarFw], alpha_long: bool, is_release_sp: bool, docs: bool) -> structs.CarParamsSP:
     CAN = CanBus(stock_cp, fingerprint)
 
-    for fw in car_fw:
-      if fw.ecu == "eps" and b"," in fw.fwVersion:
-        ret.flags |= HondaFlagsSP.EPS_MODIFIED.value
-        stock_cp.dashcamOnly = False
+    if not has_insight_atm_marker(candidate, car_fw) and any(fw.ecu == "eps" and b"," in fw.fwVersion for fw in car_fw):
+      ret.flags |= HondaFlagsSP.EPS_MODIFIED.value
+      stock_cp.dashcamOnly = False
+
+    if candidate == CAR.HONDA_INSIGHT and 0x35E in fingerprint[CAN.pt]:
+      ret.flags |= HondaFlagsSP.HAS_CAMERA_MESSAGES.value
 
     if bool(stock_cp.flags & HondaFlags.NIDEC) and bool(stock_cp.flags & HondaFlags.HYBRID):
       ret.flags |= HondaFlagsSP.NIDEC_HYBRID.value

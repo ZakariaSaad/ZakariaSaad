@@ -15,11 +15,13 @@ from opendbc.car.can_definitions import CanRecvCallable, CanSendCallable
 from opendbc.car.chrysler.values import ChryslerFlags
 from opendbc.car.ford.values import FordFlags
 from opendbc.car.gm.values import GMFlags
-from opendbc.car.honda.values import HondaFlags
+from opendbc.car.honda.honda_meps_angle_mode import ANGLE_MODE_PARAM, apply_angle_mode
+from opendbc.car.honda.values import CAR as HONDA, HondaFlags, HondaSafetyFlags, insight_gas_offset_eligible
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.car.subaru.values import SubaruFlags
 from opendbc.car.toyota.values import ToyotaFlags, ToyotaSafetyFlags
 from opendbc.car.volkswagen.values import VolkswagenFlags
+from opendbc.sunnypilot.car.honda.values_ext import HondaFlagsSP, HondaSafetyFlagsSP
 from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
 from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuningType
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
@@ -118,6 +120,8 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
   _initialize_tesla_mads_screen_button(CP, CP_SP, params_dict)
   _initialize_radar_tracks(CP, CP_SP, can_recv, can_send)
   _initialize_stop_and_go(CP, CP_SP, params_dict)
+  if CP.carFingerprint == HONDA.HONDA_INSIGHT:
+    _initialize_insight(CP, CP_SP, params_dict)
   _initialize_toyota(CP, CP_SP, params_dict)
 
 
@@ -180,6 +184,28 @@ def _initialize_stop_and_go(CP: structs.CarParams, CP_SP: structs.CarParamsSP, p
       CP_SP.flags |= SubaruFlagsSP.STOP_AND_GO_MANUAL_PARKING_BRAKE.value
     if stop_and_go or stop_and_go_manual_parking_brake:
       CP_SP.safetyParam |= SubaruSafetyFlagsSP.STOP_AND_GO
+
+
+def _initialize_insight(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  apply_angle_mode(CP, int(params_dict.get(ANGLE_MODE_PARAM, 1)) == 1)
+  honda_stock_long = int(params_dict.get("HondaEnforceStockLongitudinal", 0)) == 1
+
+  CP.flags &= ~HondaFlags.MVL_LONGITUDINAL.value
+  if int(params_dict.get("HondaLiveLearningGas", 0)) == 1 and CP.openpilotLongitudinalControl and not honda_stock_long:
+    CP.flags |= HondaFlags.MVL_LONGITUDINAL.value
+
+  if honda_stock_long:
+    CP.openpilotLongitudinalControl = False
+    CP.pcmCruise = True
+    CP_SP.flags |= HondaFlagsSP.STOCK_LONGITUDINAL.value
+    CP_SP.safetyParam |= HondaSafetyFlagsSP.STOCK_LONGITUDINAL
+    if CP.flags & HondaFlags.BOSCH:
+      CP.safetyConfigs[-1].safetyParam &= ~HondaSafetyFlags.BOSCH_LONG.value
+
+  # card supplies a drive-scoped decision after checking the attached Panda firmware and device.
+  # The controller and pandad both consume the same bit in the finished CarParams.
+  if params_dict.get("InsightGasOffsetDriveEnabled") == 1 and CP_SP.safetyParam == 0 and insight_gas_offset_eligible(CP):
+    CP.safetyConfigs[0].safetyParam |= HondaSafetyFlags.INSIGHT_GAS_OFFSET.value
 
 
 def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
