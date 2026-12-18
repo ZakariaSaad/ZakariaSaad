@@ -49,38 +49,69 @@ def test_zero_speed_uses_previous_control(active, accel, tmp_path, monkeypatch):
   assert state.standstill == (not active or accel < 0.0 or accel >= 1e-3)
 
 
-def test_acc_control_stop_flags_follow_final_accel(tmp_path, monkeypatch):
+@pytest.mark.parametrize("offset", [False, True])
+@pytest.mark.parametrize("speed", [0., 0.2])
+@pytest.mark.parametrize("launch_ticks", [6, 45])
+@pytest.mark.parametrize("phase", [0, 1])
+def test_acc_control_stop_reassertion(tmp_path, monkeypatch, offset, speed, launch_ticks, phase):
   monkeypatch.setenv("PARAMS_ROOT", str(tmp_path))
-  cp, sp = startup([eps()], alpha=True)
+  cp, sp = startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=offset)
   ci = CarInterface(cp, sp)
+  assert ci.CC.insight_gas_offset == offset
+  ci.CC.insight_gas_offset_panda_ready = ci.CC.insight_gas_offset_panda_authority = True
   bus = CanBus(cp).pt
   parser = CANParser(DBC[INSIGHT][Bus.pt], [("ACC_CONTROL", 0)], bus)
   cc = structs.CarControl(enabled=True, longActive=True)
 
-  def send(long_state, requested, expected_accel, flags):
-    cc.actuators.longControlState = long_state
-    cc.actuators.accel = requested
-    for _ in range(2):  # Controller updates at 100 Hz, ACC_CONTROL at 50 Hz.
-      now = (ci.CC.frame + 1) * 10_000_000
-      ci.update([(now, [])])
-      applied, frames = ci.apply(cc.as_reader(), structs.CarControlSP(), now)
-      messages = [m for m in frames if m[0] == 0x1df and m[2] == bus]
-      if messages:
-        assert len(messages) == 1
-        parser.update([(now, messages)])
-        packed = parser.vl["ACC_CONTROL"]
-        assert applied.accel == pytest.approx(expected_accel)
-        assert packed["ACCEL_COMMAND"] == pytest.approx(expected_accel, abs=0.00501)
-        assert (packed["STANDSTILL"], packed["STANDSTILL_RELEASE"]) == flags
-        return
-    pytest.fail("missing Insight ACC_CONTROL")
+  def tick(state, request, expected, hold, brake, velocity=0., pedal=None):
+    cc.actuators.longControlState = state
+    cc.actuators.accel = request
+    frame = ci.CC.frame
+    now = (frame + 1) * 10_000_000
+    ci.update([(now, [])])
+    cs = ci.CS.out
+    cs.canValid, cs.vEgo, cs.standstill = True, velocity, velocity == 0.
+    cs.gasPressed, cs.brakePressed = pedal == "gas", pedal == "brake"
+    ci.CS.lowspeed_source = velocity * 3.6
+    applied, frames = ci.apply(cc.as_reader(), structs.CarControlSP(), now)
+    messages = [m for m in frames if m[0] == 0x1df and m[2] == bus]
+    assert len(messages) == (frame % 2 == 0)
+    if messages:
+      parser.update([(now, messages)])
+      packed = parser.vl["ACC_CONTROL"]
+      assert applied.accel == pytest.approx(expected)
+      assert packed["ACCEL_COMMAND"] == pytest.approx(expected, abs=0.00501)
+      assert (packed["STANDSTILL"], packed["STANDSTILL_RELEASE"]) == (hold, cc.longActive and not hold)
+      assert packed["BRAKE_REQUEST"] == packed["BRAKE_LIGHTS"] == brake
+      gas = int.from_bytes(messages[0][1][:2], "big", signed=True)
+      assert gas == packed["GAS_COMMAND"]
+      if expected > 0.:
+        assert gas + (128 if offset and velocity and state == "pid" else 0) > 0
+      else:
+        assert gas == -30000
 
-  send("pid", 0.03125, 0.03125, (0, 1))
-  # The stopping ramp keeps the adjusted acceleration positive after the request goes negative.
-  for step in range(1, 18):
-    final = 0.03125 - step * 0.002
-    send("stopping", -0.125, final, (0, 1) if final > 0.0 else (1, 0))
-  send("stopping", 0.0, 0.0, (1, 0))
-  send("stopping", 0.125, 0.125, (0, 1))
+  # Start held, then launch. The first genuine launch can still be tagged stopping.
+  for _ in range(2 + phase):
+    tick("pid", -0.2, -0.2, False, True)
+  for _ in range(2):
+    tick("stopping", -0.2, -0.2, True, True)
+  for i in range(launch_ticks):
+    tick("pid" if i else "stopping", 0.319, 0.319, False, False, speed)
+
+  # First 12 packets cover -0.02 through -0.24 on the second send phase.
+  # The existing brake ramp must continue from zero, then cross the brake threshold.
+  expected = 0.
+  for i in range(130):
+    if ci.CC.frame % 2 == 0:
+      expected -= 0.002
+    tick("stopping", -min(0.01 * (i + 1), 0.6), expected, True, expected < -0.12, speed if i < 24 else 0.)
+
+  for _ in range(2):
+    tick("stopping", 0.319, 0.319, False, False)
+  for _ in range(2):
+    tick("stopping", 0., 0., True, False)
   cc.longActive = False
-  send("off", 0.0, 0.0, (0, 0))
+  for pedal in ("gas", "brake", None):
+    cc.enabled = pedal is not None
+    for _ in range(2):
+      tick("off", 0.319, 0., False, False, speed, pedal)

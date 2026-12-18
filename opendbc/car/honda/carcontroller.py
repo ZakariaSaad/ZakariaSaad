@@ -308,7 +308,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         self.brake_pid.reset()
       targetaccel = min(accel, accel + self.brake_pid.i)
     if actuators.longControlState == LongCtrlState.stopping:  # simulate the old stoppingDecelRate of 0.1 m/s^2/s @ 50hz
-      targetaccel = max(targetaccel, self.last_applied_brake - 0.002)
+      # Ramp from zero on a renewed stop, never from the previous positive launch demand.
+      targetaccel = max(targetaccel, min(self.last_applied_brake, 0.0) - 0.002)
     self.last_applied_brake = targetaccel
     self.accel = float(np.clip(targetaccel, self.params.BOSCH_ACCEL_MIN, self.params.BOSCH_ACCEL_MAX))
     gas_pedal_force = targetaccel + wind_brake_ms2 * self.windfactor + hill_brake + self.gasalpha
