@@ -57,7 +57,7 @@ def planner(*, speed=20., openpilot_long=True, live_gas=True):
   fingerprint = gen_empty_fingerprint()
   cp = CarInterface.get_params(CAR.HONDA_INSIGHT, fingerprint, [], openpilot_long, False, False)
   cp_sp = CarInterface.get_params_sp(cp, CAR.HONDA_INSIGHT, fingerprint, [], openpilot_long, False, False)
-  setup_interfaces(CarInterface, cp, cp_sp, [{"HondaLiveLearningGas": live_gas}])
+  setup_interfaces(CarInterface, cp, cp_sp, [{"HondaLiveLearningGas": str(int(live_gas))}])
   assert cp.openpilotLongitudinalControl == openpilot_long
   assert cp.longitudinalActuatorDelay == .25
   assert bool(cp.flags & HondaFlags.MVL_LONGITUDINAL) == (openpilot_long and live_gas)
@@ -229,3 +229,30 @@ def test_planner_resets_boost_before_consuming_next_prediction(openpilot_long):
   sm['carState'].vCruise = V_CRUISE_UNSET
   control.update(sm)
   assert control.model_accel_boost == pytest.approx(first_frame)
+
+
+def test_historical_personality_maps_to_relaxed():
+  control = planner()
+  sm = Messages(model_message(.25, speed=22.))
+  sm["selfdriveState"].personality = 3
+  control.update(sm)
+  assert control.model_accel_boost == 0.
+  np.testing.assert_array_equal(control.mpc.params[:, 4], 1.75)
+
+
+def test_second_lead_still_limits_accel_without_changing_insight_hud():
+  control = planner()
+  sm = Messages(model_message(1.))
+  lead = sm['radarState'].leadTwo
+  lead.present = True
+  lead.dRel = 24.
+  lead.vLead = 12.
+  lead.aLeadTau = 1.5
+  for _ in range(8):
+    control.update(sm)
+  published = {}
+  control.publish(sm, SimpleNamespace(send=lambda name, value: published.update({name: value})))
+  result = published['longitudinalPlan'].longitudinalPlan
+  assert result.longitudinalPlanSource == LongitudinalPlanSource.lead1
+  assert result.aTarget < 0.
+  assert not result.hasLead
