@@ -8,6 +8,7 @@ See the LICENSE.md file in the root directory for more details.
 import asyncio
 import json
 import os
+from pathlib import Path
 import re
 import threading
 import time
@@ -19,10 +20,13 @@ from openpilot.common.realtime import Ratekeeper
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.hardware.hw import Paths
 
-from openpilot.cereal import messaging, custom
+from openpilot.cereal import log, messaging, custom
+from openpilot.sunnypilot.models.default_chestnut import DefaultChestnutDownloader, needs_default_chestnut_download
 from openpilot.sunnypilot.models.fetcher import ModelFetcher
 from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, get_active_bundle, get_selected_bundle,
                                                   resolve_bundle_by_ref, validate_active_bundles, verify_file)
+from openpilot.sunnypilot.models.selection import complete_ordinary_selection, process_pending_selection, report_download_state
+from openpilot.sunnypilot.models.upstream_chestnut import prepare_upstream_model
 
 # (connect, read) seconds. read is per-request inactivity, not a total cap
 DOWNLOAD_TIMEOUT = (30, 30)
@@ -40,6 +44,28 @@ REPORT_INTERVAL = 0.5  # seconds between progress publications
 NO_COMPRESSION = {"Accept-Encoding": "identity"}
 SPEED_SMOOTHING = 0.7  # weight of the previous speed sample in the published speed
 SPEED_FLOOR = 0.05 * 1024 ** 2  # bytes/s; anything slower would only display as 0.0 MB/s, so it reads as no rate
+
+
+# The Insight fork prepared CD210 for ordinary Chestnut fallback. The stock
+# model and the automatic standby for other cars track master independently.
+INSIGHT_STANDBY_REF = "5b6436a90cf6902b8aaa71c2b6f3d7164d8ae391"
+
+
+def _standby_ref(params, small_models):
+  from opendbc.car.structs import car
+  from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL_REF
+  from openpilot.sunnypilot.selfdrive.car.honda_longitudinal import confirmed_vehicle_identity, get_selected_car_identity
+
+  raw = params.get("CarParamsPersistent")
+  if raw and any(bundle.ref == INSIGHT_STANDBY_REF for bundle in small_models):
+    try:
+      cp = messaging.log_from_bytes(raw, car.CarParams)
+      present, platform, brand = get_selected_car_identity(params)
+      if confirmed_vehicle_identity(cp, platform, brand, selection_present=present) == ("HONDA_INSIGHT", "honda"):
+        return INSIGHT_STANDBY_REF
+    except Exception:
+      cloudlog.exception("Unable to identify vehicle for standby model")
+  return DEFAULT_MODEL_REF
 
 
 class DownloadCancelled(Exception):
@@ -178,6 +204,9 @@ def _remove_file(path: str) -> None:
 class ModelManagerSP:
   """Manages model downloads and status reporting"""
 
+  # set while downloading outside of a user selection (stock chestnut model)
+  _background_download = False
+
   def __init__(self):
     self.params = Params()
     self.model_fetcher = ModelFetcher(self.params)
@@ -191,8 +220,13 @@ class ModelManagerSP:
     self._block_size = 128 * 1000  # 128 KB network read blocks
     self._download_start_times: dict[str, float] = {}  # Track start time per model
     self._download_ref: bytes | str | None = None
+    self._default_chestnut = DefaultChestnutDownloader()
 
   def _download_interrupted(self) -> bool:
+    if self._background_download:
+      # a user selection takes the link over from a background download
+      return (self.params.get("ModelManager_DownloadRef") is not None or
+              self.params.get_bool("IsOffroad") is False or self.params.get_bool("IsEngaged") is True)
     # only removal cancels: a different ref is a queued selection that
     # _release_download_ref leaves in place for the next tick
     return self.params.get("ModelManager_DownloadRef") is None
@@ -328,6 +362,8 @@ class ModelManagerSP:
     url = artifact.downloadUri.uri
     expected_hash = artifact.downloadUri.sha256
     filename = artifact.fileName
+    if not filename or Path(filename).name != filename or filename in ('.', '..'):
+      raise ValueError('Model artifacts must use a plain filename')
     full_path = os.path.join(destination_path, filename)
     status = custom.ModelManagerSP.DownloadStatus
     artifact.downloadProgress.resuming = False
@@ -343,13 +379,31 @@ class ModelManagerSP:
           self._set_progress(artifact, status.cached, 100)
           return
 
+      # Keep master's resumable partials. Replacements stage separately so a
+      # corrupt download cannot truncate a previously completed artifact.
+      path = full_path
+      if os.path.lexists(full_path):  # noqa: ASYNC240
+        if Path(full_path).resolve() in self._protected_model_paths():  # noqa: ASYNC240
+          raise ValueError('Refusing to overwrite a selected model artifact with different bytes: ' + filename)
+        if not _download_in_progress(full_path):
+          path = full_path + '.part'
+      if os.path.islink(path):  # noqa: ASYNC240
+        raise ValueError('Cannot resume a model download through a symlink')
       self._set_progress(artifact, status.downloading, 0)
-      await self._download_with_retries(url, full_path, artifact)
+      await self._download_with_retries(url, path, artifact)
       self._set_progress(artifact, status.verifying, 99)
-      if not await verify_file(full_path, expected_hash):
-        _remove_file(full_path)
-        _remove_download_state(full_path)
-        raise ValueError(f"Hash validation failed for {filename}")
+      try:
+        prepare_upstream_model(path, url, expected_hash)
+        if not await verify_file(path, expected_hash):
+          raise ValueError(f"Hash validation failed for {filename}")
+      except Exception:
+        _remove_file(path)
+        _remove_download_state(path)
+        raise
+      if self._download_interrupted():
+        raise DownloadCancelled('Download cancelled before publication')
+      if path != full_path:
+        os.replace(path, full_path)
 
       self._set_progress(artifact, status.downloaded, 100)
 
@@ -390,7 +444,7 @@ class ModelManagerSP:
     model_manager_state.availableBundles = self.available_models
     self.pm.send('modelManagerSP', msg)
 
-  async def _download_bundle(self, model_bundle: custom.ModelManagerSP.ModelBundle, destination_path: str, source: str) -> None:
+  async def _download_bundle(self, model_bundle: custom.ModelManagerSP.ModelBundle, destination_path: str, source: str) -> bool:
     self.selected_bundle = model_bundle
     self.selected_bundle.status = custom.ModelManagerSP.DownloadStatus.downloading
     for model in self.selected_bundle.models:
@@ -416,11 +470,14 @@ class ModelManagerSP:
       if self._download_interrupted():
         raise DownloadCancelled("Download cancelled")
       self.selected_bundle.status = custom.ModelManagerSP.DownloadStatus.downloaded
-      self.params.put(ACTIVE_BUNDLE_KEYS[source], model_bundle.to_dict(), block=True)
+      # Selection is a separate, guarded transaction. A replaced request may
+      # finish caching bytes, but cannot publish its obsolete model selection.
+      completed = complete_ordinary_selection(self.params, source, model_bundle.to_dict(), self._download_ref)
       self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
+      return completed
 
     except DownloadCancelled:
-      raise  # not a failure
+      raise
     except Exception:
       if self.selected_bundle is not None:
         self.selected_bundle.status = custom.ModelManagerSP.DownloadStatus.failed
@@ -429,9 +486,42 @@ class ModelManagerSP:
     finally:
       self._report_status()
 
-  def download(self, model_bundle: custom.ModelManagerSP.ModelBundle, destination_path: str, source: str) -> None:
+  def download(self, model_bundle: custom.ModelManagerSP.ModelBundle, destination_path: str, source: str) -> bool:
     """Main entry point for downloading a model bundle"""
-    asyncio.run(self._download_bundle(model_bundle, destination_path, source))
+    return asyncio.run(self._download_bundle(model_bundle, destination_path, source))
+
+  def download_background(self, artifacts: list[custom.ModelManagerSP.Artifact], destination_path: str) -> None:
+    """Downloads artifacts that are not a user selection; a selection made meanwhile cancels them"""
+    async def run():
+      for artifact in artifacts:
+        await self._process_artifact(artifact, destination_path)
+
+    os.makedirs(destination_path, exist_ok=True)
+    self._background_download = True
+    try:
+      asyncio.run(run())
+    finally:
+      self._background_download = False
+
+  def _ensure_default_chestnut_model(self) -> None:
+    if not needs_default_chestnut_download(self.params, self.chestnut_present):
+      return
+    if self.params.get("ModelManager_DownloadRef") is not None:
+      return
+    if not self._default_chestnut.should_attempt():
+      return
+
+    device_state = self.sm['deviceState']
+    if device_state.networkType == log.DeviceState.NetworkType.none:
+      return
+    if device_state.networkMetered:
+      cloudlog.debug("Skipping default chestnut model download on metered network")
+      return
+
+    try:
+      self._default_chestnut.run(self)
+    except Exception as e:
+      cloudlog.exception(f"Default chestnut model download failed: {e}")
 
   def _process_download_requests(self) -> None:
     # loops so a ref queued during a download starts in the same tick, without
@@ -446,16 +536,25 @@ class ModelManagerSP:
         return
       model_to_download, source = resolved
       self._download_ref = ref_to_download
+      pending = False
       try:
-        self.download(model_to_download, Paths.model_root(), source)
-      except DownloadCancelled:
+        report_download_state(self.params, ref_to_download, 'downloading')
+        completed = self.download(model_to_download, Paths.model_root(), source)
+        pending = completed is False and self.params.get('ModelManager_DownloadRef') == ref_to_download
         self.selected_bundle = None
+      except DownloadCancelled as e:
+        self.selected_bundle = None
+        report_download_state(self.params, ref_to_download, 'cancelled', str(e))
       except Exception as e:
-        cloudlog.exception(e)  # a failure stays on the row until the next request
-      else:
-        self.selected_bundle = None
+        report_download_state(self.params, ref_to_download, 'failed', str(e))
+        cloudlog.exception(e)
       finally:
-        self._release_download_ref()
+        if not pending:
+          self._release_download_ref()
+        else:
+          self._download_ref = None
+      if pending:
+        return
 
   def main_thread(self) -> None:
     """Main thread for model management"""
@@ -467,15 +566,17 @@ class ModelManagerSP:
         self.chestnut_present = self.sm['deviceState'].chestnutPresent
         self.source_models = {source: self.model_fetcher.get_bundles_for_source(source) for source in ModelFetcher.MODEL_SOURCES}
         self.available_models = self.source_models[ModelFetcher.active_source(self.chestnut_present)]
-        validate_active_bundles(self.params, self.source_models)
         self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
 
-        if get_selected_bundle(self.params, "chestnut") is not None and get_selected_bundle(self.params, "qcom") is None:
-          if self.params.get("ModelManager_DownloadRef") is None:
-            from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL_REF
-            self.params.put("ModelManager_DownloadRef", DEFAULT_MODEL_REF)
-
-        self._process_download_requests()
+        if not process_pending_selection(self.params):
+          # The shared tick has confirmed fresh off-road state. Catalog
+          # validation can reset ordinary slots, so it belongs behind that gate.
+          validate_active_bundles(self.params, self.source_models)
+          if get_selected_bundle(self.params, "chestnut") is not None and get_selected_bundle(self.params, "qcom") is None:
+            if self.params.get("ModelManager_DownloadRef") is None:
+              self.params.put("ModelManager_DownloadRef", _standby_ref(self.params, self.source_models["qcom"]))
+          self._process_download_requests()
+          self._ensure_default_chestnut_model()
 
         if self.params.get("ModelManager_ClearCache"):
           self.clear_model_cache()
@@ -488,19 +589,28 @@ class ModelManagerSP:
         cloudlog.exception(f"Error in main thread: {str(e)}")
         rk.keep_time()
 
-  def clear_model_cache(self) -> None:
-    """ Clears the model cache directory of all files except those in the active model bundle."""
-    active_files = []
+  def _protected_model_paths(self) -> set[Path]:
+    # Get list of files used by both slots' selected bundles (either may become
+    # the truly active bundle depending on hardware availability)
+    model_dir = Path(Paths.model_root())
+    protected = set()
     for source in ACTIVE_BUNDLE_KEYS:
       if selected_bundle := get_selected_bundle(self.params, source):
         for model in selected_bundle.models:
           if model.artifact.fileName:
-            active_files.append(model.artifact.fileName)
+            protected.add((model_dir / model.artifact.fileName).resolve())
 
+    return protected
+
+  def clear_model_cache(self) -> None:
+    """Remove unused cache files; keep both selected bundles."""
+
+    # Remove all files except active ones
     model_dir = Paths.model_root()
     try:
+      protected = self._protected_model_paths()
       for filename in os.listdir(model_dir):
-        if filename not in active_files:
+        if (Path(model_dir) / filename).resolve() not in protected:
           file_path = os.path.join(model_dir, filename)
           if os.path.isfile(file_path):
             os.remove(file_path)

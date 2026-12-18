@@ -14,6 +14,7 @@ from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.hardware.hw import Paths
 from openpilot.selfdrive.modeld.helpers import chestnut_present
+from openpilot.sunnypilot.models.selection import is_retired_bundle
 
 # SET ME TO THE EXACT JSON VERSION WE SET IN SUNNYPILOT_MODELS REPO
 REQUIRED_JSON_VERSION = 21
@@ -100,7 +101,7 @@ def _bundle_needs_reset(active_bundle: custom.ModelManagerSP.ModelBundle, availa
 
 def _parse_active_bundle(raw_bundle) -> "custom.ModelManagerSP.ModelBundle | None":
   try:
-    if isinstance(raw_bundle, dict) and raw_bundle and is_bundle_version_compatible(raw_bundle):
+    if isinstance(raw_bundle, dict) and raw_bundle and not is_retired_bundle(raw_bundle) and is_bundle_version_compatible(raw_bundle):
       return custom.ModelManagerSP.ModelBundle(**raw_bundle)
   except Exception:
     pass
@@ -180,7 +181,7 @@ def get_active_model_runner(params: Params | None = None, force_check: bool = Fa
 
 def _get_model():
   if bundle := get_active_bundle():
-    drive_model = next(model for model in bundle.models if model.type == ModelManager.Model.Type.supercombo)
+    drive_model = next((model for model in bundle.models if model.type == ModelManager.Model.Type.supercombo), None)
     return drive_model
   return None
 

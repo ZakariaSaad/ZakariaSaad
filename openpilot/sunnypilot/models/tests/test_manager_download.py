@@ -270,6 +270,7 @@ class ManagerDownloadTestBase(OpenpilotTestCase):
     params.get.side_effect = get
     params.put.side_effect = put
     params.remove.side_effect = lambda key: put(key, None)
+    params.get_param_path.return_value = os.path.join(self.dest, "ModelManager_SelectionState")
     return params, store
 
 
@@ -450,20 +451,59 @@ class TestManagerDownload(ManagerDownloadTestBase):
 
 class TestProcessArtifact(ManagerDownloadTestBase):
   def test_download_writes_only_its_slot(self):
+    from openpilot.sunnypilot.models import selection as selection_module
     ds = custom.ModelManagerSP.DownloadStatus
     for source, other in (("qcom", "chestnut"), ("chestnut", "qcom")): # bernoulli
       with self.subTest(source=source):
         self.make_artifact()
         self._bundle.ref = f"{source}-ref"
         self._bundle.minimumSelectorVersion = helpers.REQUIRED_JSON_VERSION
-        self.manager.params, store = self._make_params_with_store()
-        self.download_bundle(source)
-        assert ACTIVE_BUNDLE_KEYS[source] in store and ACTIVE_BUNDLE_KEYS[other] not in store
+        from openpilot.common.params import Params
+        params = self.manager.params = Params()
+        for key in ACTIVE_BUNDLE_KEYS.values():
+          params.remove(key)
+        params.put('ModelManager_DownloadRef', self._bundle.ref, block=True)
+        params.put(selection_module.REQUEST_KEY, {'id': source, 'source': source, 'ref': self._bundle.ref,
+                                                 'origin': 'device_ui', 'phase': 'pending'}, block=True)
+        params.put_bool('IsOffroad', True, block=True)
+        params.put_bool('IsEngaged', False, block=True)
+        self.manager._download_ref = self._bundle.ref
+        with mock.patch.object(selection_module, 'require_offroad'):
+          self.download_bundle(source)
+        assert params.get(ACTIVE_BUNDLE_KEYS[source]) and params.get(ACTIVE_BUNDLE_KEYS[other]) is None
         assert self.manager.selected_bundle.status == ds.downloaded
         assert self.artifact.downloadProgress.progress == 100
         assert self.artifact.downloadProgress.eta == 0 and self.artifact.downloadProgress.speed == 0
         assert self.read_path() == WHOLE_BODY
         os.remove(self.path)
+
+  def test_clear_cache_and_download_protect_both_slots(self):
+    self.manager.params, store = self._make_params_with_store()
+    for source, slot in ACTIVE_BUNDLE_KEYS.items():
+      artifact = self.make_artifact()
+      artifact.fileName = FILE_NAME if source == 'chestnut' else 'small.pkl'
+      self._bundle.minimumSelectorVersion = helpers.REQUIRED_JSON_VERSION
+      store[slot] = self._bundle.to_dict()
+      with open(os.path.join(self.dest, artifact.fileName), 'wb') as stream:
+        stream.write(b'preserved')
+    with open(os.path.join(self.dest, 'obsolete.pkl'), 'wb') as stream:
+      stream.write(b'unused')
+    with mock.patch.object(manager_module.Paths, 'model_root', return_value=self.dest):
+      self.manager.clear_model_cache()
+      assert set(os.listdir(self.dest)) == {FILE_NAME, 'small.pkl'}
+      with self.assertRaisesRegex(ValueError, 'selected model'):
+        self.process_artifact()
+      assert self.read_path() == b'preserved'
+      assert self.server.request_ranges == []
+
+  def test_corrupt_replacement_preserves_cached_file(self):
+    with open(self.path, 'wb') as stream:
+      stream.write(b'old')
+    self.server.corrupt = True
+    with self.assertRaisesRegex(ValueError, 'Hash validation'):
+      self.process_artifact()
+    assert self.read_path() == b'old'
+    assert os.listdir(self.dest) == [FILE_NAME]
 
   def test_hash_mismatch_discards_file(self):
     self.server.corrupt = True
@@ -593,6 +633,25 @@ def manifest_params(qcom_manifest, chestnut_manifest=None):
   return params
 
 
+class TestStandbyModel(OpenpilotTestCase):
+  def test_implicit_standby_only_when_identified_and_available(self):
+    from opendbc.car.structs import car
+    from openpilot.common.params import Params
+    from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL_REF
+
+    params = Params()
+    bundles = [custom.ModelManagerSP.ModelBundle(ref=manager_module.INSIGHT_STANDBY_REF)]
+    assert manager_module._standby_ref(params, bundles) == DEFAULT_MODEL_REF
+    for fingerprint in ("HONDA_CIVIC", "HONDA_INSIGHT"):
+      cp = car.CarParams(brand="honda", carFingerprint=fingerprint)
+      params.put("CarParamsPersistent", cp.to_bytes(), block=True)
+      expected = manager_module.INSIGHT_STANDBY_REF if fingerprint == "HONDA_INSIGHT" else DEFAULT_MODEL_REF
+      assert manager_module._standby_ref(params, bundles) == expected
+    assert manager_module._standby_ref(params, []) == DEFAULT_MODEL_REF
+    params.put("CarPlatformBundle", {"platform": "HONDA_CIVIC", "brand": "honda"}, block=True)
+    assert manager_module._standby_ref(params, bundles) == DEFAULT_MODEL_REF
+
+
 class TestModelFetcher(OpenpilotTestCase):
   def refetch(self, fetcher, *bundles):
     fetched = fetcher.model_parser.parse_models({"bundles": list(bundles)})
@@ -609,7 +668,9 @@ class TestModelFetcher(OpenpilotTestCase):
   def test_get_cached_bundles_reads_its_source(self):
     params = manifest_params({"bundles": [manifest_bundle("small", "aaa")]})
     assert [b.ref for b in get_cached_bundles(params, "qcom")] == ["aaa"]
-    assert [b.ref for b in get_cached_bundles(params, "chestnut")] == ["bbb"]
+    bundles = get_cached_bundles(params, "chestnut")
+    assert [b.ref for b in bundles if b.displayName == "BIG"] == ["bbb"]
+    assert {b.displayName for b in bundles} == {"BIG", "Warthog", "Fairy Tale 2"}
 
   def test_active_json_has_both_urls(self):
     params = mock.MagicMock()
@@ -620,7 +681,9 @@ class TestModelFetcher(OpenpilotTestCase):
     fetcher = ModelFetcher(manifest_params({"bundles": [manifest_bundle("small", "aaa")]}))
     with mock.patch.object(fetcher, "_fetch_and_cache_models", side_effect=AssertionError("cache should be used")):
       assert [bundle.ref for bundle in fetcher.get_bundles_for_source("qcom")] == ["aaa"]
-      assert [bundle.ref for bundle in fetcher.get_bundles_for_source("chestnut")] == ["bbb"]
+      bundles = fetcher.get_bundles_for_source("chestnut")
+      assert [b.ref for b in bundles if b.displayName == "BIG"] == ["bbb"]
+      assert {b.displayName for b in bundles} == {"BIG", "Warthog", "Fairy Tale 2"}
 
   def test_unusable_cache_is_refetched(self):
     stale = {**manifest_bundle("small", "aaa"), "minimum_selector_version": "16"}  # parses to zero valid bundles
