@@ -172,7 +172,12 @@ class Controls(ControlsExt):
 
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, self.CP_SP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
+    # The 50 Hz Insight sender can sample the first stop tick while the previous state still says PID.
+    launch_to_stop = (self.insight and self.CP.openpilotLongitudinalControl and CC.longActive and
+                      long_plan.shouldStop and self.LoC.last_output_accel > 0.)
     actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))
+    if launch_to_stop:
+      actuators.longControlState = self.LoC.long_control_state
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage

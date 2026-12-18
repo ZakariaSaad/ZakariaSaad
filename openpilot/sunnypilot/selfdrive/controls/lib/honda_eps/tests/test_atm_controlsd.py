@@ -48,3 +48,37 @@ def test_atm_controls_use_startup_selection(car_factory, tmp_path, monkeypatch, 
     controls.sm.alive['modelV2'] = False
     command, lateral_log = controls.state_control()
     assert not command.latActive and not lateral_log.active
+
+
+@pytest.mark.parametrize("should_stop", [False, True])
+def test_insight_first_tick_after_launch(car_factory, tmp_path, monkeypatch, should_stop):
+  monkeypatch.setenv("PARAMS_ROOT", str(tmp_path / "params"))
+  monkeypatch.setenv("LOG_ROOT", str(tmp_path / "logs"))
+  with OpenpilotPrefix():
+    params = Params()
+    cp, cp_sp = car_factory(alpha_long=True, native_sp=False)
+    setup_interfaces(CarInterface, cp, cp_sp, interfaces.initialize_params(params))
+    params.put("CarParams", cp.to_bytes(), block=True)
+    params.put("CarParamsSP", convert_to_capnp(cp_sp).to_bytes(), block=True)
+    controls = Controls()
+    seed_control_state(controls)
+    cs = controls.sm["carState"].as_builder()
+    cs.vEgo = 0.2
+    plan = controls.sm["longitudinalPlan"].as_builder()
+
+    def tick(stop, target):
+      cs.aEgo = target  # Zero tracking error keeps the coasting and stopping requests identical.
+      controls.sm.data["carState"] = cs.as_reader()
+      plan.shouldStop, plan.aTarget = stop, target
+      controls.sm.data["longitudinalPlan"] = plan.as_reader()
+      command, _ = controls.state_control()
+      assert command.longActive
+      return command.actuators
+
+    tick(True, -0.5)
+    for _ in range(6):
+      assert tick(False, 0.319).accel == pytest.approx(0.319)
+    # A sender on this tick must distinguish a renewed stop from ordinary PID coasting.
+    first = tick(should_stop, -0.01)
+    assert first.accel == pytest.approx(-0.01)
+    assert first.longControlState == ("stopping" if should_stop else "pid")
