@@ -166,3 +166,24 @@ class TestDesireHelperIntegration(OpenpilotTestCase):
       dh.update(carstate, True, 1.0, left_edge_detected=False, right_edge_detected=True)
     assert dh.lane_change_state == LaneChangeState.laneChangeStarting
     assert dh.desire == log.Desire.laneChangeLeft
+
+  def test_insight_edge_veto_with_nudge(self, set_lane_turn_params):
+    dh = DesireHelper(insight=True)
+    cs = DummyCarState(vEgo=15, rightBlinker=True, steeringPressed=True, steeringTorque=-1)
+    for _ in range(10):
+      dh.update(cs, True, 1., right_edge_detected=True)
+      assert dh.lane_change_state == LaneChangeState.preLaneChange
+      assert dh.desire == log.Desire.none
+    dh.update(cs, True, 1.)
+    assert dh.desire == log.Desire.laneChangeRight
+
+  def test_insight_turn_desire_holds_until_signal_clears(self, set_lane_turn_params):
+    dh = DesireHelper(insight=True)
+    cs = DummyCarState(vEgo=3, leftBlinker=True)
+    for _ in range(200):
+      dh.update(cs, True, 1.)
+      assert dh.desire == log.Desire.turnLeft
+    cs.leftBlinker = False
+    dh.update(cs, True, 1.)
+    assert dh.desire == log.Desire.none
+    assert dh.turn_frames == 0

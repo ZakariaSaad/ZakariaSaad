@@ -166,6 +166,7 @@ class Controls(ControlsExt):
 
     if not CC.latActive:
       self.LaC.reset()
+      self.lane_centering.reset()
     if not CC.longActive:
       self.LoC.reset()
 
@@ -179,6 +180,13 @@ class Controls(ControlsExt):
       new_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
     else:
       new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
+
+    if self.insight:
+      new_desired_curvature = self.lane_centering.update(
+        new_desired_curvature, model_v2, CS.vEgo, self.lane_centering_enabled, self.lane_center_offset,
+        self.lane_centering_e2e_authority, CC.latActive, bool(self.sm.all_checks(['modelV2'])),
+        self.lane_centering_pause_on_signal, bool(CS.leftBlinker or CS.rightBlinker))
+
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
     lat_delay = self.sm["lateralDelay"].lateralDelay + self.lat_smooth_seconds
 
@@ -234,7 +242,10 @@ class Controls(ControlsExt):
       hudControl.leftLaneDepart = self.sm['driverAssistance'].leftLaneDeparture
       hudControl.rightLaneDepart = self.sm['driverAssistance'].rightLaneDeparture
 
-    if self.lat_active:
+    # The Insight sampled its blinker pause timer at both control and publication.
+    # Preserve the reengagement frame when the turn signal clears.
+    lat_active = self.get_lat_active(self.sm) if self.insight else self.lat_active
+    if lat_active:
       CO = self.sm['carOutput']
       if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
         self.steer_limited_by_safety = abs(CC.actuators.steeringAngleDeg - CO.actuatorsOutput.steeringAngleDeg) > \

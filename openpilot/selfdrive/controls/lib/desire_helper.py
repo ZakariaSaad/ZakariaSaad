@@ -19,7 +19,8 @@ TURN_DESIRES = {
 }
 
 class DesireHelper:
-  def __init__(self):
+  def __init__(self, *, insight: bool = False):
+    self.insight = insight
     self.lane_change_state = LaneChangeState.off
     self.lane_change_direction = LaneChangeDirection.none
     self.lane_change_timer = 0.0
@@ -78,6 +79,10 @@ class DesireHelper:
         edge_detected = ((left_edge_detected and self.lane_change_direction == LaneChangeDirection.left) or
                          (right_edge_detected and self.lane_change_direction == LaneChangeDirection.right))
 
+        if self.insight:
+          # A nudge cannot override the Insight's edge veto. Use the configured blindspot delay for both.
+          blindspot_detected |= edge_detected
+          edge_detected = False
         self.alc.update_lane_change(blindspot_detected, edge_detected, carstate.brakePressed, torque_applied)
 
         if not one_blinker or below_lane_change_speed:
@@ -104,7 +109,7 @@ class DesireHelper:
 
     if self.lane_turn_direction != TurnDirection.none:
       self.turn_frames += 1
-      self.desire = TURN_DESIRES[self.lane_turn_direction] if self.turn_frames % self.turn_repulse else log.Desire.none
+      self.desire = TURN_DESIRES[self.lane_turn_direction] if self.insight or self.turn_frames % self.turn_repulse else log.Desire.none
     else:
       self.turn_frames = 0
       self.desire = log.Desire.none
