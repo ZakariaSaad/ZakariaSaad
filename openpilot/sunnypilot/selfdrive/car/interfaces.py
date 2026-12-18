@@ -7,12 +7,13 @@ See the LICENSE.md file in the root directory for more details.
 from typing import Any
 
 from opendbc.car import structs
+from opendbc.car.honda.values import CAR as HONDA
 from opendbc.car.interfaces import CarInterfaceBase
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.controls.lib.nnlc.helpers import get_nn_model_path
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.helpers import set_speed_limit_assist_availability
-
+from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps import atm_settings
 from openpilot.sunnypilot.sunnylink.statsd import STATSLOGSP
 
 
@@ -60,16 +61,17 @@ def _initialize_torque_lateral_control(CI: CarInterfaceBase, CP: structs.CarPara
     CI.configure_torque_tune(CP.carFingerprint, CP.lateralTuning)
 
 
-def _cleanup_unsupported_params(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params: Params | None = None) -> None:
+def _cleanup_unsupported_params(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params: Params | None = None,
+                                *, atm_image: bool = False) -> None:
   if params is None:
     params = Params()
 
-  if params.get_bool("LateralJerkTorqueController") and params.get_bool("NeuralNetworkLateralControl"):
+  if not atm_image and params.get_bool("LateralJerkTorqueController") and params.get_bool("NeuralNetworkLateralControl"):
     cloudlog.warning("LateralJerkTorqueController and NeuralNetworkLateralControl both enabled, disabling both")
     params.put_bool("LateralJerkTorqueController", False, block=True)
     params.put_bool("NeuralNetworkLateralControl", False, block=True)
 
-  if CP.steerControlType != structs.CarParams.SteerControlType.torque:
+  if CP.steerControlType != structs.CarParams.SteerControlType.torque and not atm_image:
     cloudlog.warning("SteerControlType is not torque, cleaning up params")
     params.remove("NeuralNetworkLateralControl")
     params.remove("EnforceTorqueControl")
@@ -89,11 +91,20 @@ def _cleanup_unsupported_params(CP: structs.CarParams, CP_SP: structs.CarParamsS
 
 
 def setup_interfaces(CI: CarInterfaceBase, params: Params | None = None) -> None:
+  if params is None:
+    params = Params()
+  # Persist the same first-use default the startup snapshot supplied to the Honda interface.
+  if CI.CP.carFingerprint == HONDA.HONDA_INSIGHT and params.get("HondaLiveLearningGas") is None:
+    params.put_bool("HondaLiveLearningGas", True, block=True)
   enforce_torque = _enforce_torque_lateral_control(CI.CP, params)
   nnlc_enabled = _initialize_neural_network_lateral_control(CI.CP, CI.CP_SP, params)
   _initialize_intelligent_cruise_button_management(CI.CP, CI.CP_SP, params)
-  _initialize_torque_lateral_control(CI, CI.CP, enforce_torque, nnlc_enabled)
-  _cleanup_unsupported_params(CI.CP, CI.CP_SP)
+  # An ATM image uses its stock torque tune with Angle Mode off. Keep the owner's
+  # ordinary torque preferences for a later drive with a torque image installed.
+  atm_image = atm_settings.insight_angle_image(CI.CP)
+  if not atm_image:
+    _initialize_torque_lateral_control(CI, CI.CP, enforce_torque, nnlc_enabled)
+  _cleanup_unsupported_params(CI.CP, CI.CP_SP, params, atm_image=atm_image)
 
   try:
     STATSLOGSP.raw('sunnypilot.car_params', CI.CP.to_dict())
@@ -104,6 +115,12 @@ def setup_interfaces(CI: CarInterfaceBase, params: Params | None = None) -> None
 
 def initialize_params(params) -> list[dict[str, Any]]:
   keys: list = []
+
+  # honda
+  keys.extend([
+    "HondaEnforceStockLongitudinal",
+    "HondaLiveLearningGas",
+  ])
 
   # hyundai
   keys.extend([
@@ -130,4 +147,10 @@ def initialize_params(params) -> list[dict[str, Any]]:
     "ToyotaTSS2Smooth",
   ])
 
-  return [{k: params.get(k, return_default=True)} for k in keys]
+  values = {k: params.get(k, return_default=True) for k in keys}
+  # get_car identifies the vehicle after this snapshot is constructed. Forward
+  # the fresh-Honda default without writing a Honda choice on other cars.
+  if values["HondaLiveLearningGas"] is None:
+    values["HondaLiveLearningGas"] = True
+  values[atm_settings.ANGLE_MODE_PARAM] = atm_settings.requested(params)
+  return [{k: value} for k, value in values.items()]

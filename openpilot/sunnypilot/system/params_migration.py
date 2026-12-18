@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import json
+from pathlib import Path
 
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import CAR_LIST_JSON_OUT
@@ -87,21 +88,51 @@ def _migrate_tesla_mads_screen_button(_params):
 
 def _migrate_model_bundle_slots(_params):
   # Pre-split, a chestnut user's big-model selection lived in the single
-  # ActiveBundle. Seed both slots; validation drops whichever does not match
-  # its own manifest.
+  # ActiveBundle. Seed once; an intentionally empty modern slot means Default,
+  # not permission to restore a legacy model again on the next boot.
   try:
-    if _params.get("ModelManager_ActiveBundleChestnut") is not None:
+    if _params.get_bool("ModelManager_BundleSlotsMigrated"):
       return
-    if (chestnut_bundle := _params.get("ModelManager_ActiveBundleUSBGPU")) is not None:
-      _params.put("ModelManager_ActiveBundleChestnut", chestnut_bundle, block=True)
-      cloudlog.info("params_migration: seeded ModelManager_ActiveBundleChestnut from ModelManager_ActiveBundleUSBGPU")
-      return
-    if (bundle := _params.get("ModelManager_ActiveBundle")) is None:
-      return
-    _params.put("ModelManager_ActiveBundleChestnut", bundle, block=True)
-    cloudlog.info("params_migration: seeded ModelManager_ActiveBundleChestnut from ModelManager_ActiveBundle")
+    active_json = _params.get("ModelManager_ActiveJson")
+    modern = any(_params.get(key) is not None for key in (
+      "ModelManager_ActiveBundleChestnut", "ModelManager_ModelsCache_Chestnut", "ModelManager_SelectionRequest",
+      "ModelManager_SelectionState")) or (isinstance(active_json, dict) and 'chestnut' in active_json)
+    if not modern:
+      source = 'ModelManager_ActiveBundleUSBGPU'
+      bundle = _params.get(source)
+      if bundle is None:
+        source = 'ModelManager_ActiveBundle'
+        bundle = _params.get(source)
+      if bundle is not None:
+        from openpilot.sunnypilot.models.selection import is_retired_bundle
+        if is_retired_bundle(bundle):
+          cloudlog.warning('params_migration: skipping unsupported legacy model')
+        else:
+          _params.put("ModelManager_ActiveBundleChestnut", bundle, block=True)
+          if _params.get("ModelManager_ActiveBundleChestnut") != bundle:
+            raise RuntimeError('Could not persist legacy model-slot migration')
+          cloudlog.info(f"params_migration: seeded ModelManager_ActiveBundleChestnut from {source}")
+    _params.put_bool("ModelManager_BundleSlotsMigrated", True, block=True)
+    if not _params.get_bool("ModelManager_BundleSlotsMigrated"):
+      raise RuntimeError('Could not persist model-slot migration marker')
   except Exception as e:
     cloudlog.exception(f"Error migrating model bundle slots: {e}")
+
+
+def migrate_honda_angle_settings(params):
+  """Carry saved donor choices forward before manager clears unregistered legacy keys."""
+  for old, new in (("HondaClarityAngleMode", "HondaMepsAngleMode"),
+                   ("NrdrLatAngleRateLimit", "HondaEpsAngleRateLimit"),
+                   ("NrdrMinSteerSpeed", "HondaMinSteerSpeed")):
+    try:
+      if params.get(new) is not None:
+        continue
+      raw = Path(params.get_param_path(old)).read_bytes()
+      value = params.cpp2python(new, raw) if raw else None
+      if value is not None:
+        params.put(new, value, block=True)
+    except (OSError, TypeError, ValueError):
+      continue
 
 
 def _migrate_torque_control_tune(_params):
@@ -118,6 +149,8 @@ def _migrate_torque_control_tune(_params):
 
 
 def run_migration(_params):
+  if _params.get("LongitudinalPersonality") == 3:
+    _params.put("LongitudinalPersonality", 2, block=True)
   # migrate OnroadScreenOffBrightness
   if _params.get("OnroadScreenOffBrightnessMigrated") != ONROAD_BRIGHTNESS_MIGRATION_VERSION:
     try:
@@ -158,3 +191,9 @@ def run_migration(_params):
   _migrate_model_bundle_slots(_params)
 
   _migrate_torque_control_tune(_params)
+
+  try:
+    from openpilot.sunnypilot.models.selection import _recover_or_migrate
+    _recover_or_migrate(_params)
+  except Exception as error:
+    cloudlog.exception(f"Error migrating model selection: {error}")

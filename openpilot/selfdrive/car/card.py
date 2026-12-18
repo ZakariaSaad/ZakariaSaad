@@ -9,6 +9,7 @@ from openpilot.cereal import log, custom
 from opendbc.car.structs import car
 
 from openpilot.common.params import Params
+from openpilot.common.hardware import HARDWARE
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper
 from openpilot.common.swaglog import cloudlog, ForwardingHandler
 
@@ -24,6 +25,9 @@ from openpilot.selfdrive.car.helpers import convert_to_capnp
 
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
+from openpilot.sunnypilot.selfdrive.car import insight_gas_offset_drive as insight_offset
+from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps import atm_settings
+from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.atm_fault_text import FaultTextPublisher
 
 REPLAY = "REPLAY" in os.environ
 
@@ -68,6 +72,7 @@ class Car:
   CP: car.CarParams
   CP_SP: structs.CarParamsSP
   CP_SP_capnp: custom.CarParamsSP
+  atm_fault_text: FaultTextPublisher | None = None
 
   def __init__(self, CI=None, RI=None) -> None:
     self.can_sock = messaging.sub_sock('can', timeout=20)
@@ -84,6 +89,8 @@ class Car:
     self.last_actuators_output = structs.CarControl.Actuators()
 
     self.params = Params()
+    session = self.params.get(insight_offset.SESSION)
+    drive_id = session.get("id") if isinstance(session, dict) else None
 
     self.can_callbacks = can_comm_callbacks(self.can_sock, self.pm.sock['sendcan'])
 
@@ -100,14 +107,20 @@ class Car:
 
       alpha_long_allowed = self.params.get_bool("AlphaLongitudinalEnabled")
 
-      cached_params = None
-      cached_params_raw = self.params.get("CarParamsCache")
-      if cached_params_raw is not None:
-        with car.CarParams.from_bytes(cached_params_raw) as _cached_params:
-          cached_params = _cached_params
-
       fixed_fingerprint = (self.params.get("CarPlatformBundle") or {}).get("platform", None)
       init_params_list_sp = sunnypilot_interfaces.initialize_params(self.params)
+      allow_offset, fresh_fingerprint = insight_offset.requested_configuration(self.params, HARDWARE.get_device_type())
+      init_params_list_sp.append({"InsightGasOffsetDriveEnabled": allow_offset})
+
+      cached_params = None
+      # An enrolled restart may reuse only the recognized CarParams for this drive.
+      # An initial opt-in never uses identification cached from a previous vehicle.
+      cache_key = "CarParams" if allow_offset else "CarParamsCache"
+      cached_params_raw = None if fresh_fingerprint else self.params.get(cache_key)
+      if cached_params_raw is not None:
+        with car.CarParams.from_bytes(cached_params_raw) as _cached_params:
+          if not allow_offset or insight_offset.selected(_cached_params):
+            cached_params = _cached_params
 
       self.CI = get_car(*self.can_callbacks, obd_callback(self.params), alpha_long_allowed, is_release, cached_params,
                         fixed_fingerprint, init_params_list_sp, is_release_sp)
@@ -122,6 +135,10 @@ class Car:
       assert RI is not None
       self.CI, self.CP, self.CP_SP = CI, CI.CP, CI.CP_SP
       self.RI = RI
+
+    self.atm_fault_text = FaultTextPublisher() if atm_settings.tuning_available(self.CP) else None
+    if self.CI.CC is not None and atm_settings.selected(self.CP):
+      self.CI.CC.modified_eps_settings = atm_settings.ModifiedEpsPreferences(self.params)
 
     self.CP.alternativeExperience = 0
     # mads
@@ -156,6 +173,9 @@ class Car:
             self.CI.CC.secoc_key = saved_secoc_key
         else:
           cloudlog.warning("Saved SecOC key is invalid")
+
+    self.insight_offset_selected = insight_offset.selected(self.CP)
+    insight_offset.seal_configuration(self.params, self.CP, drive_id)
 
     # Write previous route's CarParams
     prev_cp = self.params.get("CarParamsPersistent")
@@ -192,6 +212,8 @@ class Car:
 
     # Update carState from CAN
     CS, CS_SP = self.CI.update(can_list)
+    if self.atm_fault_text is not None:
+      self.atm_fault_text.update(self.CI.CS.eps_cal_status)
     CS_SP = convert_to_capnp(CS_SP)
 
     # Update radar tracks from CAN
@@ -276,6 +298,11 @@ class Car:
     if self.sm.all_alive(['carControl']):
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
+      if self.insight_offset_selected:
+        controller = self.CI.CC
+        current = self.sm.valid['pandaStates'] and 0 <= now_nanos - self.sm.logMonoTime['pandaStates'] <= insight_offset.PANDA_MAX_AGE_NS
+        controller.insight_gas_offset_panda_ready, controller.insight_gas_offset_panda_authority = insight_offset.panda_readback(
+          self.CP, self.sm['pandaStates'], current, controller.insight_gas_offset_panda_ready, self.sm.freq_ok['pandaStates'])
       self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
@@ -316,6 +343,9 @@ class Car:
     finally:
       e.set()
       t.join()
+      finish_gas_learning = getattr(self.CI.CC, "finish_gas_learning", None)
+      if finish_gas_learning is not None:
+        finish_gas_learning()
 
 
 def main():

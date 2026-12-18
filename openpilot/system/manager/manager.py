@@ -20,7 +20,9 @@ from openpilot.common.swaglog import cloudlog, add_file_handler
 from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware.hw import Paths
 
-from openpilot.sunnypilot.system.params_migration import run_migration
+from openpilot.sunnypilot.system.params_migration import migrate_honda_angle_settings, run_migration
+from openpilot.sunnypilot.selfdrive.car.live_gas_reset import consume_reset
+from openpilot.sunnypilot.selfdrive.car.insight_gas_offset_drive import device_state_current, set_drive_phase
 
 
 def manager_init() -> None:
@@ -29,6 +31,7 @@ def manager_init() -> None:
   build_metadata = get_build_metadata()
 
   params = Params()
+  migrate_honda_angle_settings(params)
   params.clear_all(ParamKeyFlag.CLEAR_ON_MANAGER_START)
   params.clear_all(ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION)
   params.clear_all(ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION)
@@ -138,6 +141,7 @@ def manager_thread() -> None:
 
   started_prev = False
   ignition_prev = False
+  check_initial_offroad = True
 
   while True:
     sm.update(1000)
@@ -155,12 +159,24 @@ def manager_thread() -> None:
 
     # update offroad state for services that don't subscribe to deviceState
     if started != started_prev:
-      params.put_bool("IsOffroad", not started, block=True)
+      set_drive_phase(params, started)
+      check_initial_offroad = False
+    elif check_initial_offroad and not started and device_state_current(sm):
+      # A restarting hardwared can briefly report started=False mid-drive. An explicit
+      # Offroad Mode holds the device off-road even while ignition stays on.
+      if params.get_bool("OffroadMode") or (not ignition and sm.all_checks(["pandaStates"]) and len(sm["pandaStates"]) == 1 and
+                                           sm["pandaStates"][0].pandaType != log.PandaState.PandaType.unknown):
+        set_drive_phase(params, False)
+        check_initial_offroad = False
 
     started_prev = started
     ignition_prev = ignition
 
     ensure_running(managed_processes.values(), started, params=params, CP=sm['carParams'], not_run=ignore)
+    try:
+      consume_reset(params, sm, managed_processes["card"])
+    except Exception:
+      cloudlog.exception("Failed to process live gas reset")
 
     running = ' '.join("{}{}\u001b[0m".format("\u001b[32m" if p.proc.is_alive() else "\u001b[31m", p.name)
                        for p in managed_processes.values() if p.proc)
