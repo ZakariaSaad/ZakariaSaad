@@ -154,6 +154,18 @@ class TestInsightATMStock(unittest.TestCase):
     self.assertFalse(self.car.linear(0, corrupt=True))
     self.assertFalse(s.safety_rx_hook(libsafety_py.make_CANPacket(0x1BE, 1, b'\x00' * 3)))
 
+  def test_pt_bus_disagrees_with_rx_table(self):
+    # Inject a bus configuration fault after enrollment. An RX checksum alone
+    # must not let a measurement on the wrong PT bus seed the angle window.
+    s = self.car.safety
+    s.safety_b.setup.honda_bosch_canfd = True
+    self.car.linear(120)
+    self.assertTrue(s.safety_a.state.honda_angle_meas_seen)
+    self.assertFalse(s.safety_b.state.honda_angle_meas_seen)
+    s.safety_tick()
+    self.assertTrue(s.safety_redundancy_fault)
+    self.car.configure()
+
   def test_mads_authority(self):
     car = self.car
     self.assertTrue(car.linear(-120))

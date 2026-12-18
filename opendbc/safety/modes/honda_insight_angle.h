@@ -63,8 +63,8 @@ static bool honda_angle_tx_violation(const CANPacket_t *msg) {
     // The jerk step (~3.6 m/s^3 at 100 Hz) is also bounded by the EPS jump table.
     const float jump = honda_angle_jump_limit(speed);
     const float step = lim / 100.0f;
-    const int step_can = (int)(((step < jump) ? step : jump) + 1.0f);
-    const int lim_can = (int)(lim + 1.0f);
+    const int step_can = limit_to_can((step < jump) ? step : jump, 1.0f, 1.0f);
+    const int lim_can = limit_to_can(lim, 1.0f, 1.0f);
     const int hi = safety.honda_angle_from_wheel ?
                    safety_clamp_int(safety.angle_meas.max, -HONDA_ANGLE_MAX_LINEAR, HONDA_ANGLE_MAX_LINEAR) : safety.desired_angle_last;
     const int lo = safety.honda_angle_from_wheel ?

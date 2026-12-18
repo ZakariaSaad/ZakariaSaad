@@ -382,6 +382,7 @@ typedef struct {
 
   bool honda_alt_brake_msg;
   bool honda_bosch_long;
+  bool honda_insight_gas_offset;
   bool honda_bosch_radarless;
   bool honda_bosch_canfd;
   bool honda_angle_mode;
