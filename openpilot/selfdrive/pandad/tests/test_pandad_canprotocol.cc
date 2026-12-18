@@ -3,6 +3,7 @@
 #include "common/tests/native_test.h"
 #include "openpilot/cereal/messaging/messaging.h"
 #include "selfdrive/pandad/panda.h"
+#include "opendbc/safety/modes/honda_insight_gas_offset.h"
 
 struct PandaTest : public Panda {
   PandaTest(int can_list_size, cereal::PandaState::PandaType hw_type);
@@ -110,6 +111,26 @@ void test_can_protocol() {
   }
 }
 
+void test_firmware_capability() {
+  using Board = cereal::PandaState::PandaType;
+  using Match = Panda::FirmwareMatch;
+  const char *file = "panda_h7.bin.signed";
+  const std::string signature(128, 'x');
+  const std::string marker(HONDA_INSIGHT_GAS_OFFSET_CAPABILITY, sizeof(HONDA_INSIGHT_GAS_OFFSET_CAPABILITY));
+  const std::string image = "signed body" + marker + signature;
+
+  CHECK(Panda::match_firmware(Board::CUATRO, file, image, signature) == Match::insightGasOffset);
+  CHECK(Panda::match_firmware(Board::TRES, file, image, signature) == Match::baseline);
+  CHECK(Panda::match_firmware(Board::CUATRO, "panda.bin.signed", image, signature) == Match::baseline);
+  CHECK(Panda::match_firmware(Board::CUATRO, file, "older image" + signature, signature) == Match::baseline);
+  CHECK(Panda::match_firmware(Board::CUATRO, file, marker.substr(0, marker.size() - 1) + "0" + signature, signature) == Match::baseline);
+  CHECK(Panda::match_firmware(Board::CUATRO, file, image, std::string(128, 'y')) == Match::mismatch);
+  CHECK(Panda::match_firmware(Board::CUATRO, file, signature, signature) == Match::mismatch);
+  CHECK(Panda::match_firmware(Board::CUATRO, file, image, signature.substr(1)) == Match::mismatch);
+  const std::string sig_with_marker = marker + std::string(128 - marker.size(), 'z');
+  CHECK(Panda::match_firmware(Board::CUATRO, file, "older image" + sig_with_marker, sig_with_marker) == Match::baseline);
+}
+
 int main() {
-  return run_native_test(test_can_protocol);
+  return run_native_test([] { test_can_protocol(); test_firmware_capability(); });
 }

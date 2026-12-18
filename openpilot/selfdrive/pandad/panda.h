@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "openpilot/cereal/gen/cpp/car.capnp.h"
@@ -69,7 +70,11 @@ public:
   std::optional<can_health_t> get_can_state(uint16_t can_number);
   void set_loopback(bool loopback);
   std::optional<std::vector<uint8_t>> get_firmware_version();
+  enum class FirmwareMatch { mismatch, baseline, insightGasOffset };
+  static FirmwareMatch match_firmware(cereal::PandaState::PandaType board, std::string_view file,
+                                      std::string_view image, std::string_view signature);
   bool up_to_date();
+  bool insight_gas_offset_supported = false;
   void set_power_saving(bool power_saving);
   void send_heartbeat(bool engaged, bool engaged_mads);
   void set_can_fd_auto(uint16_t bus, bool enabled);
