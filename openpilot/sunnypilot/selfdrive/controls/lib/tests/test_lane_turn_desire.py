@@ -187,3 +187,18 @@ class TestDesireHelperIntegration(OpenpilotTestCase):
     dh.update(cs, True, 1.)
     assert dh.desire == log.Desire.none
     assert dh.turn_frames == 0
+
+  def test_insight_steering_pressure_before_engagement_is_not_a_nudge(self, set_lane_turn_params):
+    dh = DesireHelper(insight=True)
+    dh.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGE
+    cs = DummyCarState(vEgo=15, leftBlinker=True, steeringPressed=True, steeringTorque=1)
+    dh.update(cs, False, 1.)
+    for _ in range(10):
+      dh.update(cs, True, 1.)
+      assert dh.lane_change_state == LaneChangeState.preLaneChange
+      assert dh.desire == log.Desire.none
+    cs.steeringPressed = False
+    dh.update(cs, True, 1.)
+    cs.steeringPressed = True
+    dh.update(cs, True, 1.)
+    assert dh.desire == log.Desire.laneChangeLeft
