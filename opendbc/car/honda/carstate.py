@@ -1,9 +1,16 @@
+import math
 import numpy as np
 from collections import defaultdict
 
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, create_button_events, structs
+from opendbc.car import Bus, DT_CTRL, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.honda.eps_cal_status import EpsCalStatus
+from opendbc.car.honda.meps.linear_angle import LinearAngle
+from opendbc.car.honda.meps.yaw_rate import YawRateCalibration
+from opendbc.car.honda.modified_eps import (ANGLE_OVERRIDE_END_TORQUE, ANGLE_OVERRIDE_START_TORQUE,
+                                             SteeringPressedHysteresis, angle_mode_threshold)
+from opendbc.sunnypilot.car.honda.values_ext import HondaFlagsSP
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.values import CAR, DBC, STEER_THRESHOLD, HondaFlags, CruiseButtons, CruiseSettings, \
                                                  GearShifter, CarControllerParams
@@ -52,6 +59,19 @@ class CarState(CarStateBase, CarStateExt):
     self.dash_speed_seen = False
     self.is_metric = False
     self.v_cruise_factor = 1.
+    self.insight = CP.carFingerprint == CAR.HONDA_INSIGHT
+    if self.insight:
+      self.long_active = False
+      self.plan_accel = 0.
+      self.v_ego_prev = 0.
+      self.lowspeed_source = 0.
+      self.initial_accFault_cleared = False
+      self.initial_accFault_cleared_timer = int(10 / DT_CTRL)
+      self.eps_cal_status = EpsCalStatus(CP)
+      self.linear_angle = LinearAngle(self.eps_cal_status.enabled, required=True)
+      self.published_angle_deg = 0.0
+      self.steering_pressed_hysteresis = SteeringPressedHysteresis()
+      self.atm_yaw = YawRateCalibration(0.243, 512.0, 0.16) if self.eps_cal_status.enabled else None
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -84,8 +104,19 @@ class CarState(CarStateBase, CarStateExt):
     v_wheel = sum([cp.vl["WHEEL_SPEEDS"][f"WHEEL_SPEED_{s}"] for s in ("FL", "FR", "RL", "RR")]) / 4.0 * CV.KPH_TO_MS
     v_weight = float(np.interp(v_wheel, v_weight_bp, v_weight_v))
     ret.vEgoRaw = (1. - v_weight) * cp.vl["ENGINE_DATA"]["XMISSION_SPEED"] * CV.KPH_TO_MS * self.CP.wheelSpeedFactor + v_weight * v_wheel
-    ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
-    ret.standstill = cp.vl["ENGINE_DATA"]["XMISSION_SPEED"] < 1e-5
+    if self.insight:
+      self.lowspeed_source = cp.vl["ENGINE_DATA"]["XMISSION_SPEED"]
+      # Honda speed can snap to zero while the car is still decelerating.
+      if ret.vEgoRaw < 1e-5 and self.plan_accel < 1e-3 and self.long_active:
+        self.v_ego_prev = max(self.v_ego_prev + self.plan_accel * DT_CTRL, 0.0)
+      else:
+        self.v_ego_prev = ret.vEgoRaw
+
+      ret.vEgo, ret.aEgo = self.update_speed_kf(self.v_ego_prev)
+      ret.standstill = self.v_ego_prev < 1e-5
+    else:
+      ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
+      ret.standstill = cp.vl["ENGINE_DATA"]["XMISSION_SPEED"] < 1e-5
 
     # doorOpen is true if we can find any door open, but signal locations vary, and we may only see the driver's door
     # TODO: Test the eight Nidec cars without SCM signals for driver's door state, may be able to consolidate further
@@ -149,6 +180,15 @@ class CarState(CarStateBase, CarStateExt):
     ret.steeringAngleDeg = cp.vl["STEERING_SENSORS"]["STEER_ANGLE"]
     ret.steeringRateDeg = cp.vl["STEERING_SENSORS"]["STEER_ANGLE_RATE"]
 
+    if self.insight:
+      self.published_angle_deg = ret.steeringAngleDeg
+      if self.eps_cal_status.update(cp):
+        ret.steerFaultTemporary = True
+      if self.linear_angle.update(cp, self.eps_cal_status.build_id):
+        ret.steerFaultTemporary = True
+      if self.linear_angle.latched:
+        ret.steeringAngleDeg = self.linear_angle.angle_deg
+
     ret.leftBlinker, ret.rightBlinker = self.update_blinker_from_stalk(
       250, cp.vl["SCM_FEEDBACK"]["LEFT_BLINKER"], cp.vl["SCM_FEEDBACK"]["RIGHT_BLINKER"])
     ret.brakeHoldActive = cp.vl["VSA_STATUS"]["BRAKE_HOLD_ACTIVE"] == 1
@@ -163,7 +203,13 @@ class CarState(CarStateBase, CarStateExt):
     ret.gasPressed = cp.vl["POWERTRAIN_DATA"]["PEDAL_GAS"] > 1e-5
 
     ret.steeringTorque = cp.vl["STEER_STATUS"]["STEER_TORQUE_SENSOR"]
-    ret.steeringPressed = abs(ret.steeringTorque) > STEER_THRESHOLD.get(self.CP.carFingerprint, 1200)
+    if self.insight and self.eps_cal_status.enabled:
+      start = angle_mode_threshold(ANGLE_OVERRIDE_START_TORQUE, self.published_angle_deg)
+      end = angle_mode_threshold(ANGLE_OVERRIDE_END_TORQUE, self.published_angle_deg)
+      ret.steeringPressed = self.steering_pressed_hysteresis.update(ret.steeringTorque, start, end)
+      ret.yawRate = -self.atm_yaw.update(cp.vl["KINEMATICS"]["YAW_RATE"], ret.standstill) * CV.DEG_TO_RAD
+    else:
+      ret.steeringPressed = abs(ret.steeringTorque) > STEER_THRESHOLD.get(self.CP.carFingerprint, 1200)
 
     if self.CP.flags & HondaFlags.BOSCH:
       # The PCM always manages its own cruise control state, but doesn't publish it
@@ -201,6 +247,19 @@ class CarState(CarStateBase, CarStateExt):
     ret.cruiseState.enabled = cp.vl["POWERTRAIN_DATA"]["ACC_STATUS"] != 0
     ret.cruiseState.available = bool(cp.vl[self.car_state_scm_msg]["MAIN_ON"])
 
+    if self.insight:
+      # Until the initial fault clears, block cruise without latching an irreversible ACC fault.
+      if ret.accFaulted:
+        if not self.initial_accFault_cleared:
+          # block via cruiseState since accFaulted is not reversible until offroad
+          ret.accFaulted = False
+          ret.cruiseState.available = False
+      elif self.initial_accFault_cleared_timer == 0:
+        self.initial_accFault_cleared = True
+
+      if self.initial_accFault_cleared_timer > 0:
+        self.initial_accFault_cleared_timer -= 1
+
     # Gets rid of Pedal Grinding noise when brake is pressed at slow speeds for some models
     if self.CP.carFingerprint in (CAR.HONDA_PILOT, CAR.HONDA_RIDGELINE):
       if ret.deprecated.brake > 0.1:
@@ -235,11 +294,22 @@ class CarState(CarStateBase, CarStateExt):
 
     CarStateExt.update_ext(self, ret, can_parsers)
 
+    if self.insight:
+      if self.CP_SP.flags & HondaFlagsSP.HAS_CAMERA_MESSAGES:
+        raw = cp.vl["CAMERA_MESSAGES"]["SPEED_LIMIT_SIGN"] % 32
+        ret_sp.speedLimit = raw * 5.0 * CV.MPH_TO_MS if 1 <= raw <= 17 else 0.0
+      if ret.gearShifter == GearShifter.brake:
+        ret.brakePressed = True
+
     return ret, ret_sp
 
   def get_can_parsers(self, CP, CP_SP):
+    pt_messages = []
+    if self.insight and self.eps_cal_status.enabled:
+      # The angle protocol has independent freshness checks.
+      pt_messages += [("EPS_CAL_STATUS", math.nan), ("EPS_LINEAR_ANGLE", math.nan)]
     parsers = {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).pt),
+      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, CanBus(CP).pt),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).camera),
     }
     if CP.flags & HondaFlags.HAS_BSM:

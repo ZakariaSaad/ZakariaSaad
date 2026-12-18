@@ -2,7 +2,7 @@
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.interfaces import RadarInterfaceBase
-from opendbc.car.honda.values import DBC
+from opendbc.car.honda.values import CAR, DBC
 
 
 def _create_nidec_can_parser(car_fingerprint):
@@ -17,8 +17,8 @@ class RadarInterface(RadarInterfaceBase):
     self.radar_fault = False
     self.radar_wrong_config = False
 
-    # Nidec only. With Bosch radar we're only steering for now, so radard gets no points
-    self.rcp = None if CP.radarUnavailable or Bus.radar not in DBC[CP.carFingerprint] else _create_nidec_can_parser(CP.carFingerprint)
+    # A historical Insight capture may mark radar available. Never interpret it as Nidec.
+    self.rcp = None if CP.radarUnavailable or CP.carFingerprint == CAR.HONDA_INSIGHT else _create_nidec_can_parser(CP.carFingerprint)
     self.trigger_msg = 0x445
 
   def _update(self, rcp, updated_messages):
