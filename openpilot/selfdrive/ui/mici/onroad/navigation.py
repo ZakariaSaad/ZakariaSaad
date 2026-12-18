@@ -31,7 +31,7 @@ def format_distance(meters: float) -> str:
 
 
 class NavigationPanel(Widget):
-  """Turn instructions around the map frames mapsd publishes for the model."""
+  """Turn instructions around the map frames published by mapsd."""
 
   def __init__(self):
     super().__init__()
@@ -65,7 +65,7 @@ class NavigationPanel(Widget):
 
   @property
   def map_ready(self):
-    return self._texture is not None and 0 <= rl.get_time() - self._frame_time < STALE_SECONDS
+    return self._texture is not None and self._frame_time > 0 and 0 <= rl.get_time() - self._frame_time < STALE_SECONDS
 
   def _draw_status(self, rect):
     """What the map is waiting on, in place of the map."""

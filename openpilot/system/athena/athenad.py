@@ -769,9 +769,19 @@ def cancelUpload(upload_id: str | list[str]) -> dict[str, int | str]:
   UploadQueueCache.cache(upload_queue)
   return {"success": 1}
 
-@dispatcher.add_method(latitude=number(-90, 90), longitude=number(-180, 180))
-def setNavDestination(latitude: float, longitude: float) -> dict[str, int | str]:
-  Params().put("NavDestination", {"latitude": latitude, "longitude": longitude}, block=True)
+def optional_place(value: object) -> bool:
+  return value is None or isinstance(value, str)
+
+
+@dispatcher.add_method(latitude=number(-90, 90), longitude=number(-180, 180), place_name=optional_place, place_details=optional_place)
+def setNavDestination(latitude: float, longitude: float, place_name: str | None = None,
+                      place_details: str | None = None) -> dict[str, int | str]:
+  destination: dict[str, float | str] = {"latitude": latitude, "longitude": longitude}
+  if place_name is not None:
+    destination["place_name"] = place_name
+  if place_details is not None:
+    destination["place_details"] = place_details
+  Params().put("NavDestination", destination, block=True)
   return {"success": 1}
 
 

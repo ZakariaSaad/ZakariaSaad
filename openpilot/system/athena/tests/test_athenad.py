@@ -117,6 +117,14 @@ class TestAthenadMethods(OpenpilotTestCase):
         set_destination(latitude, longitude)
       assert self.params.get("NavDestination") == destination
 
+    updated = {'latitude': 40., 'longitude': -75., 'place_name': "Next stop", 'place_details': "Entrance B"}
+    assert set_destination(**updated) == {"success": 1}
+    assert self.params.get("NavDestination") == updated
+    for invalid in ({'latitude': False}, {'place_details': {}}, {'place_name': 12}):
+      with self.assertRaises(TypeError):
+        set_destination(**(updated | invalid))
+      assert self.params.get("NavDestination") == updated
+
     assert dispatcher["clearNavDestination"]() == {"success": 1}
     assert dispatcher["clearNavDestination"]() == {"success": 1}
     assert self.params.get("NavDestination") is None
