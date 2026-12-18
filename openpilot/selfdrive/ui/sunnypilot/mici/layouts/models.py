@@ -10,8 +10,10 @@ import raylib_nb as rl
 
 from openpilot.cereal import custom
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigConfirmationDialog, BigDialog
-from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_selected_bundle
+from openpilot.sunnypilot.models.helpers import get_selected_bundle
+from openpilot.sunnypilot.models.selection import selection_status
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigParamControl
+from openpilot.selfdrive.ui.sunnypilot.model_selection import ModelSelectionRequest
 from openpilot.selfdrive.ui.ui_state import ui_state, device
 from openpilot.selfdrive.ui.sunnypilot.model_info import (active_source, big_model_state, bundles_for_source, carrying_model,
                                                            default_model_name, model_cache_size_mb, model_info, queued_name,
@@ -22,6 +24,28 @@ from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.label import UnifiedLabel
 from openpilot.system.ui.widgets.scroller import NavScroller
 
+
+class ModelSelectionDialog(BigDialog):
+  """Keep the shared off-road request guard out of the render loop."""
+  def __init__(self, params, *, source: str, ref: str | None, is_offroad: bool, on_finished, cancel: bool = False):
+    super().__init__(tr("Model selection"), tr("Checking off-road status. The current model stays selected until the replacement is ready."))
+    self.request = ModelSelectionRequest(params, source=source, ref=ref, offroad=is_offroad, cancel=cancel)
+    self.worker = self.request.worker
+    self._on_finished, self._shown_result = on_finished, False
+
+  def _back_enabled(self):
+    return not self.worker.is_alive()
+
+  def _update_state(self):
+    super()._update_state()
+    if self.request.finished.is_set():
+      self._card.set_text(tr("Model selection blocked") if self.request.error else tr("Model selection"))
+      self._card.set_value(self.request.description())
+      if not self._shown_result:
+        self._shown_result = True
+        self._on_finished()
+
+
 def _model_info() -> tuple[str, str, str]:
   """(active model, info header, info text) for the panel. Runner-matched: the
   active line names what actually drives, and a notable big-model state takes
@@ -29,9 +53,6 @@ def _model_info() -> tuple[str, str, str]:
   source, active_name, other_name = model_info()
   state = big_model_state()
   _, _, carry_display = carrying_model()
-  if carry_display is None:
-    big = get_selected_bundle(ui_state.params, "chestnut")
-    carry_display = big.displayName if big else default_model_name("chestnut")
   active_text = (carry_display or active_name).lower()
   if state == 'failed':
     return active_text, tr("big model"), tr("unavailable")
@@ -80,6 +101,7 @@ class ModelsLayoutMici(NavScroller):
     self._download_frame = 0
     self._was_downloading = False
     self._selection_source: str | None = None
+    self._model_selection: ModelSelectionDialog | None = None
 
     self.select_model_btn = BigButton(tr("select model"))
     self.select_model_btn.set_click_callback(self._show_folders)
@@ -89,7 +111,7 @@ class ModelsLayoutMici(NavScroller):
     self._refresh_start: float | None = None
 
     self.cancel_download_btn = BigButton(tr("cancel download"))
-    self.cancel_download_btn.set_click_callback(lambda: ui_state.params.remove("ModelManager_DownloadRef"))
+    self.cancel_download_btn.set_click_callback(self._cancel_selection)
 
     self.clear_cache_btn = BigButton(tr("clear cache"), value=f"{model_cache_size_mb():.1f} MB")
     self.clear_cache_btn.set_click_callback(self._confirm_clear_cache)
@@ -99,9 +121,23 @@ class ModelsLayoutMici(NavScroller):
                                            description=tr("Adds a gentle nudge toward lane center on top of the model's own steering, stronger when " +
                                                           "lane lines are clear. Yields around obstacles. Not available with the Default model."))
 
-    self.main_items = [self.current_model_info, self.select_model_btn, self.cancel_download_btn, self.refresh_btn, self.clear_cache_btn,
-                       self.blendful_toggle]
+    self.main_items = [self.current_model_info, self.select_model_btn,
+                       self.cancel_download_btn, self.refresh_btn, self.clear_cache_btn, self.blendful_toggle]
     self._scroller.add_widgets(self.main_items)
+
+  def _model_selection_running(self):
+    return self._model_selection is not None and self._model_selection.worker.is_alive()
+
+  def _request_selection(self, source: str, ref: str | None, *, on_finished=lambda: None, cancel: bool = False):
+    if self._model_selection_running():
+      return
+    self._model_selection = ModelSelectionDialog(
+      ui_state.params, source=source, ref=ref, is_offroad=ui_state.is_offroad(), on_finished=on_finished, cancel=cancel)
+    gui_app.push_widget(self._model_selection)
+
+  def _cancel_selection(self):
+    request = selection_status(ui_state.params)
+    self._request_selection(request.get('source', 'chestnut'), request.get('ref'), cancel=True)
 
   @property
   def model_manager(self):
@@ -132,8 +168,8 @@ class ModelsLayoutMici(NavScroller):
     for source, label in (("qcom", tr("small models")), ("chestnut", tr("big models"))):
       bundle = get_selected_bundle(ui_state.params, source)
       value = (bundle.internalName if bundle else default_model_name(source)).lower()
-      if source == active:
-        value += f" ({tr('active')})"
+      if source == active and (ui_state.is_offroad() or carrying_model()[1] == (bundle.internalName if bundle else default_model_name(source))):
+        value += f" ({tr('selected') if ui_state.is_offroad() else tr('active')})"
       btn = BigButton(label.lower(), value=value)
       btn.set_click_callback(lambda s=source: self._select_hardware(s))
       hardware_btns.append(btn)
@@ -171,12 +207,12 @@ class ModelsLayoutMici(NavScroller):
     self._scroller.scroll_panel.set_offset(0.0)
 
   def _select_model(self, bundle):
-    ui_state.params.put("ModelManager_DownloadRef", bundle.ref)
     self._pop_to_main()
+    self._request_selection(self._selection_source, bundle.ref)
 
   def _select_default(self, source):
-    ui_state.params.remove(ACTIVE_BUNDLE_KEYS[source])
     self._pop_to_main()
+    self._request_selection(source, 'Default')
 
   def _confirm_clear_cache(self):
     icon = gui_app.texture("icons_mici/settings/network/new/trash.png", 54, 64)
@@ -217,7 +253,7 @@ class ModelsLayoutMici(NavScroller):
   def _update_state(self):
     super()._update_state()
 
-    self.select_model_btn.set_enabled(ui_state.is_offroad())
+    self.select_model_btn.set_enabled(ui_state.is_offroad() and not self._model_selection_running())
     self.cancel_download_btn.set_visible(False)
     self.current_model_info.current_model_header._shimmer = False
     self.current_model_info.info_header._shimmer = False
@@ -260,7 +296,7 @@ class ModelsLayoutMici(NavScroller):
     self.refresh_btn.set_enabled(ui_state.is_offroad() and not is_downloading and not refreshing)
     self.refresh_btn.set_value(tr("fetching...") if refreshing else "")
 
-    self.current_model_info.current_model_header.set_text(tr("active model"))
+    self.current_model_info.current_model_header.set_text(tr("selected model") if ui_state.is_offroad() else tr("active model"))
     active_text, info_header, info_text = _model_info()
     self.current_model_info.current_model_text.set_text(active_text)
     self.current_model_info.info_header.set_text(info_header)
@@ -311,3 +347,12 @@ class ModelsLayoutMici(NavScroller):
     elif manager.selectedBundle and manager.selectedBundle.status == custom.ModelManagerSP.DownloadStatus.downloaded:
       self.current_model_info.info_header.set_text(tr("downloaded"))
       self.current_model_info.info_text.set_text(tr("downloaded"))
+
+    requested = selection_status(ui_state.params)
+    if not is_downloading and requested.get('state') in ('pending', 'preparing', 'downloading'):
+      self.cancel_download_btn.set_visible(True)
+      self.cancel_download_btn.set_text(tr("cancel model selection"))
+    self.cancel_download_btn.set_enabled(ui_state.is_offroad() and not self._model_selection_running())
+    if not is_downloading and requested.get('state') in ('pending', 'preparing', 'downloading', 'failed', 'cancelled'):
+      self.current_model_info.info_header.set_text(requested['state'])
+      self.current_model_info.info_text.set_text(requested.get('message', ''))

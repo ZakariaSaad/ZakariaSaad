@@ -9,7 +9,9 @@ import time
 import raylib_nb as rl
 
 from openpilot.cereal import custom
-from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_selected_bundle, resolve_bundle_by_ref
+from openpilot.sunnypilot.models.helpers import get_selected_bundle, resolve_bundle_by_ref
+from openpilot.sunnypilot.models.selection import selection_status
+from openpilot.selfdrive.ui.sunnypilot.model_selection import ModelSelectionRequest, selection_message
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.ui_state import device, ui_state
 from openpilot.selfdrive.ui.sunnypilot.model_info import (big_model_state, bundles_for_source, carrying_model, default_model_name,
@@ -30,6 +32,32 @@ from openpilot.system.ui.sunnypilot.widgets.tree_dialog import TreeOptionDialog,
 if gui_app.sunnypilot_ui():
   from openpilot.system.ui.sunnypilot.widgets.list_view import button_item_sp as button_item
 
+class ModelSelectionDialog(ConfirmDialog):
+  """Show the shared request status without blocking the render thread."""
+  def __init__(self, params, *, source: str, ref: str | None, is_offroad: bool, on_finished, cancel: bool = False):
+    super().__init__(tr("Checking off-road status. The current model stays selected until the replacement is ready."),
+                     tr("Close"), cancel_text="")
+    self.request = ModelSelectionRequest(params, source=source, ref=ref, offroad=is_offroad, cancel=cancel)
+    self.worker = self.request.worker
+    self._on_finished, self._shown_result = on_finished, False
+    self._confirm_button.set_enabled(lambda: not self.worker.is_alive())
+
+  def _confirm_button_callback(self):
+    if not self.worker.is_alive():
+      super()._confirm_button_callback()
+
+  def _cancel_button_callback(self):
+    if not self.worker.is_alive():
+      super()._cancel_button_callback()
+
+  def _update_state(self):
+    super()._update_state()
+    if self.request.finished.is_set():
+      self.set_text((tr("Model selection blocked: ") if self.request.error else "") + self.request.description())
+      if not self._shown_result:
+        self._shown_result = True
+        self._on_finished()
+
 
 class ModelsLayout(Widget):
   def __init__(self):
@@ -43,6 +71,7 @@ class ModelsLayout(Widget):
     self._refreshing = False
     self._refresh_start: float | None = None
     self._last_note = None
+    self._model_selection: ModelSelectionDialog | None = None
     self.last_cache_calc_time = 0
 
     self._initialize_items()
@@ -80,9 +109,9 @@ class ModelsLayout(Widget):
       callback=self._clear_cache
     )
 
-    self.cancel_download_item = button_item(lambda: tr("Cancel Verification") if self._verifying else tr("Cancel Download"),
+    self.cancel_download_item = button_item(lambda: tr("Cancel Verification") if self._verifying else tr("Cancel Model Selection"),
                                             tr("Cancel"), "",
-                                            lambda: ui_state.params.remove("ModelManager_DownloadRef"))
+                                            self._cancel_selection)
 
     self.lane_turn_value_control = option_item_sp(tr("Adjust Lane Turn Speed"), "LaneTurnValue", 500, 2000,
                                                   tr("Set the maximum speed for lane turn desires. Default is 19 mph."),
@@ -112,8 +141,22 @@ class ModelsLayout(Widget):
                                         lambda v: f"{v / 100:.2f} m")
 
     self.items = [self.small_model_item, self.big_model_item, self.cancel_download_item, self.download_item, self.refresh_item, self.clear_cache_item,
-                  self.blendful_toggle, self.lane_turn_desire_toggle, self.lane_turn_value_control, self.lagd_toggle, self.delay_control,
-                  self.camera_offset]
+                  self.blendful_toggle, self.lane_turn_desire_toggle, self.lane_turn_value_control,
+                  self.lagd_toggle, self.delay_control, self.camera_offset]
+
+  def _request_selection(self, source: str, ref: str | None, *, cancel: bool = False):
+    if self._model_selection_running():
+      return
+    self._model_selection = ModelSelectionDialog(
+      ui_state.params, source=source, ref=ref, is_offroad=ui_state.is_offroad(), cancel=cancel, on_finished=lambda: None)
+    gui_app.push_widget(self._model_selection)
+
+  def _model_selection_running(self):
+    return self._model_selection is not None and self._model_selection.worker.is_alive()
+
+  def _cancel_selection(self):
+    request = selection_status(ui_state.params)
+    self._request_selection(request.get('source', 'chestnut'), request.get('ref'), cancel=True)
 
   def _update_lagd_description(self, lagd_toggle: bool):
     desc = tr("Enable this for the car to learn and adapt its steering response time. Disable to use a fixed steering response time. " +
@@ -135,7 +178,7 @@ class ModelsLayout(Widget):
       if response == DialogResult.CONFIRM:
         ui_state.params.put_bool("ModelManager_ClearCache", True)
 
-    dialog = ConfirmDialog(tr("This will delete ALL downloaded models from the cache except the currently active model. Are you sure?"),
+    dialog = ConfirmDialog(tr("Delete unused downloaded models? Selected models and required fallback files are kept."),
                            tr("Clear Cache"), callback=_callback)
     gui_app.push_widget(dialog)
 
@@ -159,7 +202,7 @@ class ModelsLayout(Widget):
     bundle = self.model_manager.selectedBundle if self.model_manager else None
     progresses = [model.artifact.downloadProgress for model in bundle.models if model.artifact.fileName] if bundle else []
     if bundle is None or not progresses or bundle.status not in (custom.ModelManagerSP.DownloadStatus.downloading,
-                                                                 custom.ModelManagerSP.DownloadStatus.failed):
+                                               custom.ModelManagerSP.DownloadStatus.failed):
       self.download_item.action_item.update(name="", segments=self._slot_segments())
       return
 
@@ -187,7 +230,7 @@ class ModelsLayout(Widget):
         segments.append(("|", rl.GRAY, None, None))
       bundle = get_selected_bundle(ui_state.params, source)
       name = bundle.internalName if bundle else default_model_name(source)
-      color = ON_COLOR if (source == carry_source and name == carry_internal) else rl.LIGHTGRAY
+      color = ON_COLOR if not ui_state.is_offroad() and source == carry_source and name == carry_internal else rl.LIGHTGRAY
       name = "● " + name
       if source == "chestnut":
         if big_state == 'failed':
@@ -212,7 +255,10 @@ class ModelsLayout(Widget):
   def _status_note(self) -> str:
     """The failover story for the Model Status row. One-way big -> small, and the
     fallback is runner-matched: a Default big can only fall back to the Default
-    small (stock modeld), a custom big has no automatic fallback yet."""
+    small (stock modeld), a custom big uses the prepared ordinary small fallback."""
+    requested = selection_status(ui_state.params)
+    if requested.get('state') in ('pending', 'preparing', 'failed', 'cancelled'):
+      return selection_message(requested)
     if not ui_state.chestnut_present:
       return ""
     big_bundle = get_selected_bundle(ui_state.params, "chestnut")
@@ -267,11 +313,11 @@ class ModelsLayout(Widget):
     selected_ref = self.model_dialog.selection_ref
     self.model_dialog = None
     if selected_ref == "Default":
-      if self._selection_source in ACTIVE_BUNDLE_KEYS:
-        ui_state.params.remove(ACTIVE_BUNDLE_KEYS[self._selection_source])
+      if self._selection_source in ('qcom', 'chestnut'):
+        self._request_selection(self._selection_source, 'Default')
       return
     if selected_bundle := self._resolve_selected_bundle(selected_ref):
-      ui_state.params.put("ModelManager_DownloadRef", selected_bundle.ref)
+      self._request_selection(self._selection_source, selected_bundle.ref)
 
   def _resolve_selected_bundle(self, ref):
     source_bundles = {source: bundles_for_source(source) for source in ("qcom", "chestnut")}
@@ -355,12 +401,15 @@ class ModelsLayout(Widget):
     self._update_lagd_description(live_delay)
     self.model_manager = ui_state.sm["modelManagerSP"]
     self._handle_bundle_download_progress()
+    if selection_status(ui_state.params).get('state') in ('pending', 'preparing', 'downloading'):
+      self.cancel_download_item.set_visible(True)
+    self.cancel_download_item.action_item.set_enabled(ui_state.is_offroad() and not self._model_selection_running())
 
     carry_source, _, carry_display = carrying_model()
     for item, item_source in ((self.small_model_item, "qcom"), (self.big_model_item, "chestnut")):
       bundle = get_selected_bundle(ui_state.params, item_source)
       name = bundle.displayName if bundle else default_model_name(item_source)
-      color = ON_COLOR if (item_source == carry_source and name == carry_display) else style.ITEM_TEXT_VALUE_COLOR
+      color = ON_COLOR if not ui_state.is_offroad() and item_source == carry_source and name == carry_display else style.ITEM_TEXT_VALUE_COLOR
       item.action_item.set_value(name, color)
 
     note = self._status_note()
@@ -369,9 +418,9 @@ class ModelsLayout(Widget):
       self._set_item_note(self.download_item, note)
 
     offroad = ui_state.is_offroad()
-    self.small_model_item.action_item.set_enabled(offroad)
-    self.big_model_item.action_item.set_enabled(offroad)
-    self.small_model_item.set_description("" if offroad else tr("Only available when vehicle is off, or always offroad mode is on"))
+    self.small_model_item.action_item.set_enabled(offroad and not self._model_selection_running())
+    self.big_model_item.action_item.set_enabled(offroad and not self._model_selection_running())
+    self.small_model_item.set_description("" if offroad else tr("Model selection requires genuine off-road and disengaged status"))
 
     # manager is offroad-only, so an onroad clear would never be serviced
     self.clear_cache_item.action_item.set_enabled(offroad and not self._downloading and not self._clearing)

@@ -56,7 +56,7 @@ def big_model_state() -> str | None:
 def carrying_model() -> tuple[str | None, str | None, str | None]:
   """(source, internal name, display name) of what actually drives. Runner-matched:
   when a Default big cannot carry, stock modeld runs the Default small, never the
-  small slot's pick; a custom big has no automatic fallback yet -> (None, None, None)."""
+  small slot's pick; a custom big uses its configured ordinary small fallback."""
   source = active_source()
   if source == "chestnut":
     bundle = get_selected_bundle(ui_state.params, "chestnut")
@@ -68,6 +68,9 @@ def carrying_model() -> tuple[str | None, str | None, str | None]:
     if get_selected_bundle(ui_state.params, "chestnut") is None:
       name = default_model_name("qcom")
       return "qcom", name, name
+    bundle = get_selected_bundle(ui_state.params, "qcom")
+    if bundle:
+      return "qcom", bundle.internalName, bundle.displayName
     return None, None, None
   bundle = get_selected_bundle(ui_state.params, "qcom")
   if bundle:
