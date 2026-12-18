@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
+from functools import lru_cache
 import hashlib
 import os
 import numpy as np
@@ -14,7 +15,7 @@ from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.hardware.hw import Paths
 from openpilot.selfdrive.modeld.helpers import chestnut_present
-from openpilot.sunnypilot.models.selection import is_retired_bundle
+from openpilot.sunnypilot.models.selection import REQUEST_KEY, UNAVAILABLE, ModelSelectionError, _default_ready, is_retired_bundle
 
 # SET ME TO THE EXACT JSON VERSION WE SET IN SUNNYPILOT_MODELS REPO
 REQUIRED_JSON_VERSION = 21
@@ -26,7 +27,7 @@ ACTIVE_BUNDLE_KEYS = {
   "qcom": "ModelManager_ActiveBundle",
   "chestnut": "ModelManager_ActiveBundleChestnut",
 }
-_LAST_VALIDATED_RAW: dict[str, dict | None] = {}
+_drive_runner: tuple[Params, int] | None = None
 
 
 def _compute_hash(file_path: str) -> str | None:
@@ -42,9 +43,20 @@ async def verify_file(file_path: str, expected_hash: str) -> bool:
   return file_hash == expected_hash.lower() if file_hash else False
 
 
+@lru_cache(maxsize=32)
+def _verified_digest(path: str, identity: tuple) -> str | None:
+  # Off-road process predicates run repeatedly. Rehash on changes to the
+  # file, including replacement or same-size corruption, not every tick.
+  return _compute_hash(path)
+
+
 def _verify_file(file_path: str, expected_hash: str) -> bool:
-  file_hash = _compute_hash(file_path)
-  return file_hash == expected_hash.lower() if file_hash else False
+  try:
+    stat = os.stat(file_path)
+    identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return stat.st_size > 0 and _verified_digest(file_path, identity) == expected_hash.lower()
+  except OSError:
+    return False
 
 
 def is_bundle_version_compatible(bundle: dict) -> bool:
@@ -66,10 +78,13 @@ def _bundle_artifacts(bundle: custom.ModelManagerSP.ModelBundle) -> list[tuple[s
   return artifacts
 
 
-def _bundle_is_valid_locally(bundle: custom.ModelManagerSP.ModelBundle) -> bool:
-  model_root = Paths.model_root()
-  return all(_verify_file(os.path.join(model_root, file_name), expected_hash)
-             for file_name, expected_hash in _bundle_artifacts(bundle))
+def bundle_ready(bundle: "custom.ModelManagerSP.ModelBundle | None") -> bool:
+  if bundle is None or bundle.runner != ModelManager.Runner.tinygrad or bundle.minimumSelectorVersion != REQUIRED_JSON_VERSION:
+    return False
+  artifacts = _bundle_artifacts(bundle)
+  return bool(artifacts) and len(artifacts) == len(bundle.models) and all(
+    os.path.basename(name) == name and _verify_file(os.path.join(Paths.model_root(), name), digest)
+    for name, digest in artifacts)
 
 
 def _bundle_needs_reset(active_bundle: custom.ModelManagerSP.ModelBundle, available_bundles: list[custom.ModelManagerSP.ModelBundle] | None) -> bool:
@@ -96,7 +111,7 @@ def _bundle_needs_reset(active_bundle: custom.ModelManagerSP.ModelBundle, availa
     if set(_bundle_artifacts(active_bundle)) != set(_bundle_artifacts(matching_bundle)):
       return True
 
-  return not _bundle_is_valid_locally(active_bundle)
+  return False
 
 
 def _parse_active_bundle(raw_bundle) -> "custom.ModelManagerSP.ModelBundle | None":
@@ -110,7 +125,12 @@ def _parse_active_bundle(raw_bundle) -> "custom.ModelManagerSP.ModelBundle | Non
 
 def get_selected_bundle(params: Params | None = None, source: str = "qcom") -> "custom.ModelManagerSP.ModelBundle | None":
   params = params or Params()
-  return _parse_active_bundle(params.get(ACTIVE_BUNDLE_KEYS[source]))
+  # An interrupted multi-slot commit is not visible until recovery finishes.
+  journal = params.get(REQUEST_KEY)
+  key = ACTIVE_BUNDLE_KEYS[source]
+  if isinstance(journal, dict) and journal.get("phase") == "committing":
+    return _parse_active_bundle(journal.get("previous", {}).get(key))
+  return _parse_active_bundle(params.get(key))
 
 
 def get_active_source(chestnut: bool | None = None, chestnut_active: bool | None = None,
@@ -126,6 +146,8 @@ def get_active_bundle(params: Params | None = None, *, chestnut: bool | None = N
   # no cross-slot fallback: an empty active slot means the hardware default, which
   # only stock modeld can run - modeld_v2 requires a real bundle
   params = params or Params()
+  if chestnut is None and params.get("ModelRunnerTypeCache") in (ModelManager.Runner.stock, UNAVAILABLE):
+    return None
   return get_selected_bundle(params, get_active_source(chestnut=chestnut))
 
 
@@ -145,16 +167,11 @@ def _validate_active_bundle(params: Params, source: str, available_bundles: list
   if not raw_bundle:
     return
 
-  if _LAST_VALIDATED_RAW.get(key) == raw_bundle:
-    return
-
   active_bundle = _parse_active_bundle(raw_bundle)
-  if active_bundle is None or _bundle_needs_reset(active_bundle, available_bundles):
+  # Keep a compatible small preference even if its file needs repair.
+  if active_bundle is None or _bundle_needs_reset(active_bundle, available_bundles) or (source == "chestnut" and not bundle_ready(active_bundle)):
     cloudlog.warning(f"Active model bundle invalid for {source}; resetting to default")
     params.remove(key)
-    _LAST_VALIDATED_RAW[key] = None
-  else:
-    _LAST_VALIDATED_RAW[key] = raw_bundle
 
 
 def validate_active_bundles(params: Params, source_bundles: dict[str, list[custom.ModelManagerSP.ModelBundle]]) -> None:
@@ -164,18 +181,34 @@ def validate_active_bundles(params: Params, source_bundles: dict[str, list[custo
   get_active_model_runner(params, force_check=True)
 
 
+def runner_for_slots(small, big, chestnut: bool) -> int:
+  # An empty hardware slot means stock, not the other slot. A custom
+  # Chestnut model always needs a loadable QCOM model for failover.
+  if bundle_ready(small) and (not chestnut or bundle_ready(big)):
+    return ModelManager.Runner.tinygrad
+  try:
+    _default_ready('qcom')
+  except (OSError, ModelSelectionError):
+    # Neither model process can publish a valid modelV2 without its small model.
+    return UNAVAILABLE
+  return ModelManager.Runner.stock
+
+
 def get_active_model_runner(params: Params | None = None, force_check: bool = False) -> int:
+  global _drive_runner
   params = params or Params()
-  cached_runner_type = params.get("ModelRunnerTypeCache")
-  if cached_runner_type is not None and not force_check:
-    return cached_runner_type
-  runner_type = custom.ModelManagerSP.Runner.stock
-  if active_bundle := get_active_bundle(params):
-    runner_type = active_bundle.runner.raw
+  # Only reuse a decision made by this process for this drive. The persisted
+  # cache is also read by the UI and can predate a repair or an interrupted switch.
+  onroad = not force_check and not params.get_bool("IsOffroad")
+  if onroad and _drive_runner is not None and _drive_runner[0] is params:
+    return _drive_runner[1]
 
-  if cached_runner_type != runner_type:
+  runner_type = runner_for_slots(get_selected_bundle(params), get_selected_bundle(params, "chestnut"), chestnut_present())
+  _drive_runner = (params, runner_type) if onroad else None
+  if params.get("ModelRunnerTypeCache") != runner_type:
+    if runner_type == UNAVAILABLE:
+      cloudlog.error("Driving model unavailable: no verified QCOM standby or installed default")
     params.put("ModelRunnerTypeCache", int(runner_type), block=True)
-
   return runner_type
 
 

@@ -33,6 +33,7 @@ from openpilot.sunnypilot.models import helpers
 from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, get_active_bundle, get_active_source, get_selected_bundle,
                                                   resolve_bundle_by_ref, validate_active_bundles)
 from openpilot.sunnypilot.models.manager import DownloadCancelled, ModelManagerSP
+from openpilot.sunnypilot.models.tests.bundles import installed_bundle
 
 FILE_NAME = 'driving_test_tinygrad.pkl'
 # fixed-seed random bytes: every piece differs, so a misplaced piece changes the file
@@ -240,11 +241,12 @@ class ManagerDownloadTestBase(OpenpilotTestCase):
     return artifact
 
   def download_bundle(self, source: str):
-    asyncio.run(self.manager._download_bundle(self._bundle, self.dest, source))
+    asyncio.run(self.manager._download_bundle(self._bundle, self.dest, source, request_id=source))
 
   def request_download(self) -> dict:
     self.make_artifact()
     self._bundle.ref = "ref"
+    self._bundle.runner = "tinygrad"
     self._bundle.minimumSelectorVersion = helpers.REQUIRED_JSON_VERSION
     self.manager.source_models = {"qcom": [self._bundle], "chestnut": []}
     self.manager.params, store = self._make_params_with_store()
@@ -457,6 +459,7 @@ class TestProcessArtifact(ManagerDownloadTestBase):
       with self.subTest(source=source):
         self.make_artifact()
         self._bundle.ref = f"{source}-ref"
+        self._bundle.runner = "tinygrad"
         self._bundle.minimumSelectorVersion = helpers.REQUIRED_JSON_VERSION
         from openpilot.common.params import Params
         params = self.manager.params = Params()
@@ -468,9 +471,13 @@ class TestProcessArtifact(ManagerDownloadTestBase):
         params.put_bool('IsOffroad', True, block=True)
         params.put_bool('IsEngaged', False, block=True)
         self.manager._download_ref = self._bundle.ref
-        with mock.patch.object(selection_module, 'require_offroad'):
+        previous = None
+        if source == "chestnut":
+          previous = installed_bundle(self.dest, "small")
+          params.put(ACTIVE_BUNDLE_KEYS[other], previous, block=True)
+        with mock.patch.object(selection_module, 'require_offroad'), mock.patch.object(manager_module.Paths, 'model_root', return_value=self.dest):
           self.download_bundle(source)
-        assert params.get(ACTIVE_BUNDLE_KEYS[source]) and params.get(ACTIVE_BUNDLE_KEYS[other]) is None
+        assert params.get(ACTIVE_BUNDLE_KEYS[source]) and params.get(ACTIVE_BUNDLE_KEYS[other]) == previous
         assert self.manager.selected_bundle.status == ds.downloaded
         assert self.artifact.downloadProgress.progress == 100
         assert self.artifact.downloadProgress.eta == 0 and self.artifact.downloadProgress.speed == 0
@@ -715,10 +722,6 @@ def slot_params(qcom=None, chestnut=None):
 
 
 class TestActiveBundle(OpenpilotTestCase):
-  def setUp(self):
-    super().setUp()
-    helpers._LAST_VALIDATED_RAW.clear()
-
   def test_active_source(self):
     for gpu, source in ((False, "qcom"), (True, "chestnut")):
       with mock.patch("openpilot.sunnypilot.models.helpers.chestnut_present", return_value=gpu):
@@ -751,16 +754,17 @@ class TestActiveBundle(OpenpilotTestCase):
       validate_active_bundles(params, {"qcom": [], "chestnut": []})
     params.remove.assert_not_called()
 
-  def test_reset_recomputes_runner_from_surviving_slot(self):
-    tinygrad = int(custom.ModelManagerSP.Runner.tinygrad)
-    big_raw = raw_bundle("big", runner=tinygrad)
+  def test_reset_does_not_run_surviving_big_without_standby(self):
+    root = self.enterContext(tempfile.TemporaryDirectory())
+    self.enterContext(mock.patch.object(helpers.Paths, "model_root", return_value=root))
+    big_raw = installed_bundle(root, "big")
     params = slot_params(qcom=raw_bundle("gone"), chestnut=big_raw)
     catalog = {"qcom": [custom.ModelManagerSP.ModelBundle(**raw_bundle("other"))],
                "chestnut": [custom.ModelManagerSP.ModelBundle(**big_raw)]}
     with mock.patch("openpilot.sunnypilot.models.helpers.chestnut_present", return_value=True):
       validate_active_bundles(params, catalog)
     params.remove.assert_called_once_with("ModelManager_ActiveBundle")
-    params.put.assert_called_once_with("ModelRunnerTypeCache", tinygrad, block=True)
+    params.put.assert_called_once_with("ModelRunnerTypeCache", custom.ModelManagerSP.Runner.stock, block=True)
 
 
 @unittest.skipUnless(os.environ.get('RUN_INTEGRATION_TESTS'), 'requires external network')

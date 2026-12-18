@@ -53,7 +53,7 @@ from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.modeld_v2.helpers import load_model
 from openpilot.sunnypilot.modeld_v2.frame_fusion import fused_with_warp
 from openpilot.sunnypilot.modeld_v2.model_adapters import get_model_adapter
-from openpilot.sunnypilot.models.helpers import get_active_bundle
+from openpilot.sunnypilot.models.helpers import bundle_ready, get_active_bundle
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
@@ -285,14 +285,20 @@ def main(demo=False):
   cloudlog.bind(daemon=PROCESS_NAME)
   setproctitle(PROCESS_NAME)
 
-  CHESTNUT = _find_driving_pkl(get_active_bundle(chestnut=True)) is not None and (chestnut_present() or cable_connected())
+  # Recheck in the loader process before advertising Chestnut or starting
+  # either device. The manager already chose stock if standby was unavailable.
+  params = Params()
+  params.remove("ChestnutActive")
+  params.remove("ChestnutLoading")
+  override = _find_driving_pkl(None) is not None
+  if not override and not bundle_ready(get_active_bundle(chestnut=False)):
+    raise RuntimeError("Driving model unavailable: QCOM standby failed startup validation")
+  CHESTNUT = (chestnut_present() or cable_connected()) and (override or bundle_ready(get_active_bundle(chestnut=True)))
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000
 
-  params = Params()
   params.put_bool("ChestnutLoading", CHESTNUT)
-  params.remove("ChestnutActive")
 
   gc.disable()
 
@@ -325,6 +331,7 @@ def main(demo=False):
   st = time.monotonic()
 
   model = None
+  retry = False
   if CHESTNUT:
     big_model = None
     def load_big():
@@ -343,12 +350,13 @@ def main(demo=False):
     if model is None and not params.get_bool("ChestnutRetry"):
       # a crank can cut the chestnut power during the load, retry once with an onroad cycle
       cloudlog.error("big model load failed, cycling onroad to retry")
+      retry = True
       params.put_bool("ChestnutRetry", True)
       params.put_bool("OnroadCycleRequested", True)
-    else:
-      params.put_bool("ChestnutActive", model is not None)
 
-  small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False) if model is None or CHESTNUT else None
+  small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False)
+  if CHESTNUT and not retry:
+    params.put_bool("ChestnutActive", model is not None)
   if model is None:
     model = small_model
   params.put_bool("ChestnutLoading", False)

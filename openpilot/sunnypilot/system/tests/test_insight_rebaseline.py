@@ -80,10 +80,16 @@ def test_schema_and_processes(tmp_path):
 @pytest.mark.parametrize("runner", ["stock", "tinygrad"])
 def test_route_changes_do_not_switch_model_process(tmp_path, monkeypatch, runner):
   from openpilot.cereal import custom
+  from openpilot.sunnypilot.models import helpers
+  from openpilot.sunnypilot.models.tests.bundles import installed_bundle
   from openpilot.system.athena import athenad
   from openpilot.system.manager.process_config import managed_processes
   params = Params(str(tmp_path / "params"))
   monkeypatch.setattr(athenad, "Params", lambda: params)
+  monkeypatch.setattr(helpers, "chestnut_present", lambda: False)
+  monkeypatch.setattr(helpers.Paths, "model_root", lambda: str(tmp_path))
+  if runner == "tinygrad":
+    params.put("ModelManager_ActiveBundle", installed_bundle(tmp_path, "small"), block=True)
   params.put("ModelRunnerTypeCache", int(getattr(custom.ModelManagerSP.Runner, runner)), block=True)
   params.put_bool("NavigationEnabled", True, block=True)
   targets = ("mapsd", "navd", "modeld", "modeld_tinygrad", "modeld_warmup")

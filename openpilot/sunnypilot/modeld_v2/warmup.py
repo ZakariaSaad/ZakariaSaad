@@ -14,7 +14,7 @@ from openpilot.common.hardware.hw import Paths
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.modeld_v2.helpers import cache_is_fresh, load_model, read_parts
-from openpilot.sunnypilot.models.helpers import get_selected_bundle
+from openpilot.sunnypilot.models.helpers import bundle_ready, get_selected_bundle
 
 
 def main():
@@ -25,7 +25,7 @@ def main():
   params, failed, native, spawn = Params(), set(), set(), multiprocessing.get_context("spawn")
   while True:
     bundle = get_selected_bundle(params, "qcom")
-    path = os.path.join(Paths.model_root(), bundle.models[0].artifact.fileName) if bundle and bundle.models else ""
+    path = os.path.join(Paths.model_root(), bundle.models[0].artifact.fileName) if bundle_ready(bundle) else ""
     if os.path.isfile(path) and not cache_is_fresh(path) and (attempt := (path, os.stat(path).st_mtime_ns)) not in failed | native:
       if "input_specs" in read_parts(path)[1]:  # native models are fused
         native.add(attempt)

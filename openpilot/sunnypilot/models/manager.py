@@ -13,6 +13,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 import requests
 from openpilot.common.params import Params
@@ -21,11 +22,11 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.hardware.hw import Paths
 
 from openpilot.cereal import log, messaging, custom
+from openpilot.sunnypilot.models import selection
 from openpilot.sunnypilot.models.default_chestnut import DefaultChestnutDownloader, needs_default_chestnut_download
 from openpilot.sunnypilot.models.fetcher import ModelFetcher
-from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, get_active_bundle, get_selected_bundle,
+from openpilot.sunnypilot.models.helpers import (ACTIVE_BUNDLE_KEYS, bundle_ready, get_active_bundle, get_selected_bundle,
                                                   resolve_bundle_by_ref, validate_active_bundles, verify_file)
-from openpilot.sunnypilot.models.selection import complete_ordinary_selection, process_pending_selection, report_download_state
 from openpilot.sunnypilot.models.upstream_chestnut import prepare_upstream_model
 
 # (connect, read) seconds. read is per-request inactivity, not a total cap
@@ -222,17 +223,21 @@ class ModelManagerSP:
     self._download_ref: bytes | str | None = None
     self._default_chestnut = DefaultChestnutDownloader()
 
+  def _onroad_or_engaged(self) -> bool:
+    return self.params.get_bool("IsOffroad") is False or self.params.get_bool("IsEngaged") is True
+
   def _download_interrupted(self) -> bool:
+    if self._onroad_or_engaged():
+      return True
     if self._background_download:
       # a user selection takes the link over from a background download
-      return (self.params.get("ModelManager_DownloadRef") is not None or
-              self.params.get_bool("IsOffroad") is False or self.params.get_bool("IsEngaged") is True)
+      return self.params.get("ModelManager_DownloadRef") is not None
     # only removal cancels: a different ref is a queued selection that
     # _release_download_ref leaves in place for the next tick
     return self.params.get("ModelManager_DownloadRef") is None
 
   def _release_download_ref(self) -> None:
-    if self.params.get("ModelManager_DownloadRef") == self._download_ref:
+    if self.params.get("ModelManager_DownloadRef") == self._download_ref and not selection.pending_request_id(self.params):
       self.params.remove("ModelManager_DownloadRef")
     self._download_ref = None
 
@@ -306,6 +311,8 @@ class ModelManagerSP:
     loop = asyncio.get_running_loop()
 
     total, ranged = await loop.run_in_executor(None, _probe_size, url)
+    if self._download_interrupted():
+      raise DownloadCancelled("Download cancelled")
     pieces: list[tuple[int, int | None]] = list(_piece_ranges(total, PIECE_SIZE)) if ranged else [(0, None)]
     layout = {"total": total, "piece_size": PIECE_SIZE, "ranged": ranged, "sha256": artifact.downloadUri.sha256}
     done = await loop.run_in_executor(None, _prepare_target, path, layout)
@@ -353,7 +360,7 @@ class ModelManagerSP:
             raise DownloadCancelled("Download cancelled") from e
           await asyncio.sleep(min(RETRY_POLL, remaining))
 
-  async def _process_artifact(self, artifact, destination_path: str) -> None:
+  async def _process_artifact(self, artifact, destination_path: str, *, repair=False) -> None:
     if not artifact.downloadUri.uri:
       return None
     if self._download_interrupted():
@@ -383,13 +390,15 @@ class ModelManagerSP:
       # corrupt download cannot truncate a previously completed artifact.
       path = full_path
       if os.path.lexists(full_path):  # noqa: ASYNC240
-        if Path(full_path).resolve() in self._protected_model_paths():  # noqa: ASYNC240
+        if Path(full_path).resolve() in self._protected_model_paths(repair=artifact if repair else None):  # noqa: ASYNC240
           raise ValueError('Refusing to overwrite a selected model artifact with different bytes: ' + filename)
-        if not _download_in_progress(full_path):
+        if repair or not _download_in_progress(full_path):
           path = full_path + '.part'
       if os.path.islink(path):  # noqa: ASYNC240
         raise ValueError('Cannot resume a model download through a symlink')
       self._set_progress(artifact, status.downloading, 0)
+      if self._download_interrupted():
+        raise DownloadCancelled("Download cancelled")
       await self._download_with_retries(url, path, artifact)
       self._set_progress(artifact, status.verifying, 99)
       try:
@@ -404,6 +413,7 @@ class ModelManagerSP:
         raise DownloadCancelled('Download cancelled before publication')
       if path != full_path:
         os.replace(path, full_path)
+        _remove_download_state(full_path)
 
       self._set_progress(artifact, status.downloaded, 100)
 
@@ -444,7 +454,35 @@ class ModelManagerSP:
     model_manager_state.availableBundles = self.available_models
     self.pm.send('modelManagerSP', msg)
 
-  async def _download_bundle(self, model_bundle: custom.ModelManagerSP.ModelBundle, destination_path: str, source: str) -> bool:
+  def _standby(self):
+    selected = get_selected_bundle(self.params, "qcom")
+    if bundle_ready(selected):
+      return None
+    catalog = self.source_models["qcom"]
+    ref = selected.ref if selected else _standby_ref(self.params, catalog)
+    for bundle in catalog:
+      if bundle.ref == ref:
+        return bundle
+    raise ValueError("QCOM standby is unavailable in the current catalog")
+
+  async def _prepare_bundle(self, bundle, destination_path: str, source: str) -> None:
+    selected = get_selected_bundle(self.params, "qcom") if source == "qcom" else None
+    seen_artifacts = set()
+    for model in bundle.models:
+      artifact = model.artifact
+      if not artifact.fileName:
+        continue
+      if artifact.fileName in seen_artifacts:
+        artifact.downloadProgress.status = custom.ModelManagerSP.DownloadStatus.cached
+        artifact.downloadProgress.progress = 100
+        artifact.downloadProgress.eta = 0
+        artifact.downloadProgress.speed = 0
+      else:
+        seen_artifacts.add(artifact.fileName)
+        await self._process_artifact(artifact, destination_path, repair=selected is not None and selected.ref == bundle.ref)
+
+  async def _download_bundle(self, model_bundle: custom.ModelManagerSP.ModelBundle, destination_path: str, source: str,
+                             request_id: str | None = None) -> bool:
     self.selected_bundle = model_bundle
     self.selected_bundle.status = custom.ModelManagerSP.DownloadStatus.downloading
     for model in self.selected_bundle.models:
@@ -453,26 +491,30 @@ class ModelManagerSP:
     os.makedirs(destination_path, exist_ok=True)
 
     try:
-      seen_artifacts: set[str] = set()
-      for model in self.selected_bundle.models:
-        artifact = model.artifact
-        if not artifact.fileName:
-          continue
-        if artifact.fileName in seen_artifacts:
-          artifact.downloadProgress.status = custom.ModelManagerSP.DownloadStatus.cached
-          artifact.downloadProgress.progress = 100
-          artifact.downloadProgress.eta = 0
-          artifact.downloadProgress.speed = 0
-        else:
-          seen_artifacts.add(artifact.fileName)
-          await self._process_artifact(artifact, destination_path)
+      await self._prepare_bundle(model_bundle, destination_path, source)
+      standby = None
+      if source == "chestnut" and not self._download_interrupted():
+        if selection.pending_request_id(self.params) != request_id or self.params.get("ModelManager_DownloadRef") != self._download_ref:
+          return False
+        if standby := self._standby():
+          # The first transfer may have outlived the original off-road snapshot.
+          try:
+            selection.require_offroad(self.params)
+          except selection.ModelSelectionError as error:
+            selection.report_download_state(self.params, self._download_ref, 'pending', str(error), request_id=request_id)
+            return False
+          selection.report_download_state(self.params, self._download_ref, 'preparing', 'Preparing QCOM standby.', request_id=request_id)
+          await self._prepare_bundle(standby, destination_path, "qcom")
+          standby.status = custom.ModelManagerSP.DownloadStatus.downloaded
 
       if self._download_interrupted():
         raise DownloadCancelled("Download cancelled")
-      self.selected_bundle.status = custom.ModelManagerSP.DownloadStatus.downloaded
-      # Selection is a separate, guarded transaction. A replaced request may
-      # finish caching bytes, but cannot publish its obsolete model selection.
-      completed = complete_ordinary_selection(self.params, source, model_bundle.to_dict(), self._download_ref)
+      # Keep the requested row in progress until the guarded transaction commits.
+      status = custom.ModelManagerSP.DownloadStatus.downloaded
+      completed = selection.complete_ordinary_selection(self.params, source, {**model_bundle.to_dict(), "status": status},
+                                                        self._download_ref, request_id=request_id, standby=standby.to_dict() if standby else None)
+      if completed:
+        self.selected_bundle.status = status
       self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
       return completed
 
@@ -486,9 +528,10 @@ class ModelManagerSP:
     finally:
       self._report_status()
 
-  def download(self, model_bundle: custom.ModelManagerSP.ModelBundle, destination_path: str, source: str) -> bool:
+  def download(self, model_bundle: custom.ModelManagerSP.ModelBundle, destination_path: str, source: str,
+               request_id: str | None = None) -> bool:
     """Main entry point for downloading a model bundle"""
-    return asyncio.run(self._download_bundle(model_bundle, destination_path, source))
+    return asyncio.run(self._download_bundle(model_bundle, destination_path, source, request_id))
 
   def download_background(self, artifacts: list[custom.ModelManagerSP.Artifact], destination_path: str) -> None:
     """Downloads artifacts that are not a user selection; a selection made meanwhile cancels them"""
@@ -537,24 +580,40 @@ class ModelManagerSP:
       model_to_download, source = resolved
       self._download_ref = ref_to_download
       pending = False
+      request_id = selection.pending_request_id(self.params)
+      report = partial(selection.report_download_state, self.params, ref_to_download, request_id=request_id)
       try:
-        report_download_state(self.params, ref_to_download, 'downloading')
-        completed = self.download(model_to_download, Paths.model_root(), source)
+        report('downloading')
+        completed = self.download(model_to_download, Paths.model_root(), source, request_id)
         pending = completed is False and self.params.get('ModelManager_DownloadRef') == ref_to_download
         self.selected_bundle = None
       except DownloadCancelled as e:
         self.selected_bundle = None
-        report_download_state(self.params, ref_to_download, 'cancelled', str(e))
+        pending = self._onroad_or_engaged()
+        report('pending' if pending else 'cancelled', 'Waiting until off road.' if pending else str(e))
       except Exception as e:
-        report_download_state(self.params, ref_to_download, 'failed', str(e))
+        pending = self._onroad_or_engaged()
+        report('pending' if pending else 'failed', str(e))
         cloudlog.exception(e)
       finally:
-        if not pending:
+        # Explicit requests own their download ref, even on cancel/reselect
+        # of the same model. Only release an unclaimed background ref here.
+        if not pending and request_id is None:
           self._release_download_ref()
         else:
           self._download_ref = None
       if pending:
         return
+
+  def _process_selections(self) -> None:
+    if selection.process_pending_selection(self.params, standby_ref=lambda: _standby_ref(self.params, self.source_models["qcom"])):
+      return
+    validate_active_bundles(self.params, self.source_models)
+    if get_selected_bundle(self.params, "chestnut") is not None and self.params.get("ModelManager_DownloadRef") is None:
+      if standby := self._standby():
+        self.params.put("ModelManager_DownloadRef", standby.ref, block=True)
+    self._process_download_requests()
+    self._ensure_default_chestnut_model()
 
   def main_thread(self) -> None:
     """Main thread for model management"""
@@ -568,15 +627,7 @@ class ModelManagerSP:
         self.available_models = self.source_models[ModelFetcher.active_source(self.chestnut_present)]
         self.active_bundle = get_active_bundle(self.params, chestnut=self.chestnut_present)
 
-        if not process_pending_selection(self.params):
-          # The shared tick has confirmed fresh off-road state. Catalog
-          # validation can reset ordinary slots, so it belongs behind that gate.
-          validate_active_bundles(self.params, self.source_models)
-          if get_selected_bundle(self.params, "chestnut") is not None and get_selected_bundle(self.params, "qcom") is None:
-            if self.params.get("ModelManager_DownloadRef") is None:
-              self.params.put("ModelManager_DownloadRef", _standby_ref(self.params, self.source_models["qcom"]))
-          self._process_download_requests()
-          self._ensure_default_chestnut_model()
+        self._process_selections()
 
         if self.params.get("ModelManager_ClearCache"):
           self.clear_model_cache()
@@ -589,7 +640,7 @@ class ModelManagerSP:
         cloudlog.exception(f"Error in main thread: {str(e)}")
         rk.keep_time()
 
-  def _protected_model_paths(self) -> set[Path]:
+  def _protected_model_paths(self, *, repair=None) -> set[Path]:
     # Get list of files used by both slots' selected bundles (either may become
     # the truly active bundle depending on hardware availability)
     model_dir = Path(Paths.model_root())
@@ -597,6 +648,10 @@ class ModelManagerSP:
     for source in ACTIVE_BUNDLE_KEYS:
       if selected_bundle := get_selected_bundle(self.params, source):
         for model in selected_bundle.models:
+          # Only repair the exact bytes expected by the saved standby.
+          if source == "qcom" and repair is not None and model.artifact.fileName == repair.fileName and (
+              model.artifact.downloadUri.sha256 == repair.downloadUri.sha256):
+            continue
           if model.artifact.fileName:
             protected.add((model_dir / model.artifact.fileName).resolve())
 

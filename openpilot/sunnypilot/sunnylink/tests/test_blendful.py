@@ -10,6 +10,7 @@ import pytest
 from openpilot.cereal import custom
 from openpilot.common.params import Params, ParamKeyFlag, ParamKeyType
 from openpilot.sunnypilot.models import helpers
+from openpilot.sunnypilot.models.tests.bundles import installed_bundle
 from openpilot.sunnypilot.sunnylink.capabilities import CAPABILITY_FIELDS, CAR_CAPABILITY_FIELDS, generate_capabilities
 
 
@@ -67,21 +68,19 @@ def test_capability_follows_manager_runner_cache_not_highlighted_slot(device, ru
 
 
 @pytest.mark.parametrize("chestnut,big_custom,small_custom,eligible", [
-  (True, True, False, True),
+  (True, True, False, False),
+  (True, True, True, True),
   (True, False, True, False),
   (False, True, False, False),
   (False, False, True, True),
 ])
-def test_manager_active_source_drives_capability(device, chestnut, big_custom, small_custom, eligible):
+def test_manager_active_source_drives_capability(device, tmp_path, monkeypatch, chestnut, big_custom, small_custom, eligible):
   params = device.params
+  monkeypatch.setattr(helpers.Paths, "model_root", lambda: str(tmp_path))
   if big_custom:
-    params.put("ModelManager_ActiveBundleChestnut", {
-      "ref": "ordinary-big", "runner": "tinygrad", "minimumSelectorVersion": helpers.REQUIRED_JSON_VERSION,
-    }, block=True)
+    params.put("ModelManager_ActiveBundleChestnut", installed_bundle(tmp_path, "ordinary-big"), block=True)
   if small_custom:
-    params.put("ModelManager_ActiveBundle", {
-      "ref": "ordinary-small", "runner": "tinygrad", "minimumSelectorVersion": helpers.REQUIRED_JSON_VERSION,
-    }, block=True)
+    params.put("ModelManager_ActiveBundle", installed_bundle(tmp_path, "ordinary-small"), block=True)
   with patch.object(helpers, "chestnut_present", return_value=chestnut):
     runner = helpers.get_active_model_runner(params, force_check=True)
   assert (runner == custom.ModelManagerSP.Runner.tinygrad) is eligible

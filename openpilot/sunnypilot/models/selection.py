@@ -13,6 +13,7 @@ import uuid
 from openpilot.sunnypilot.models.offroad import ModelSelectionError, require_offroad
 
 DEFAULT_REF = 'Default'
+UNAVAILABLE = -1
 REQUEST_KEY = 'ModelManager_SelectionRequest'
 STATE_KEY = 'ModelManager_SelectionState'
 SLOTS = {'qcom': 'ModelManager_ActiveBundle', 'chestnut': 'ModelManager_ActiveBundleChestnut'}
@@ -78,8 +79,12 @@ def _put(params, key, value):
     raise ModelSelectionError('Could not persist ' + key)
 
 
+def pending_request_id(params):
+  return _record(params, REQUEST_KEY).get('id')
+
+
 def _current(params, request):
-  return bool(request.get('id')) and _record(params, REQUEST_KEY).get('id') == request['id']
+  return bool(request.get('id')) and pending_request_id(params) == request['id']
 
 
 def _state(params, request, state, message):
@@ -99,6 +104,8 @@ def selection_status(params):
   source = source if source in SLOTS else 'chestnut'
   selected = _selected_ref(params, source)
   state, message = record.get('state', 'selected'), record.get('message', 'Selected model applies on the next drive.')
+  if params.get('ModelRunnerTypeCache') == UNAVAILABLE and not request:
+    state, message = 'failed', 'Driving model unavailable. Restore the QCOM model or installed default before driving.'
   if request and request.get('id') != record.get('id'):
     state, message = 'pending', 'Model selection is pending; current selections remain in use.'
   return {**record, 'state': state, 'message': message, 'source': source,
@@ -175,10 +182,10 @@ def cancel_model_selection(params, *, offroad=True, origin='device_ui', expected
     return selection_status(params)
 
 
-def report_download_state(params, ref, state, message=''):
+def report_download_state(params, ref, state, message='', *, request_id):
   with _lock(params):
     request = _record(params, REQUEST_KEY)
-    if request.get('ref') != ref:
+    if request.get('ref') != ref or request.get('id') != request_id:
       return
     _state(params, request, state, message or ('Preparing ordinary model: ' + state))
     if state in ('failed', 'cancelled'):
@@ -217,6 +224,14 @@ def _commit(params, request, changes):
     try:
       for key, value in changes.items():
         _put(params, key, value)
+      # The manager can start a drive while the journal is open. Readers still
+      # see "previous" at this point; defer publication until the next off-road tick.
+      if not params.get_bool('IsOffroad') or params.get_bool('IsEngaged') or (
+          request['ref'] != DEFAULT_REF and params.get('ModelManager_DownloadRef') != request['ref']):
+        _restore(params, previous)
+        _put(params, REQUEST_KEY, request)
+        _state(params, request, 'pending', 'Waiting until off road.')
+        return False
       # Completed state is written before clearing the journal. Recovery can
       # distinguish an interrupted successful commit from a partial write.
       _state(params, request, 'selected', 'Model selection completed; applies on the next drive. Controls are not engaged.')
@@ -271,7 +286,7 @@ def _recover_or_migrate(params):
       _put(params, 'ModelManager_DownloadRef', None)
 
 
-def process_pending_selection(params):
+def process_pending_selection(params, *, standby_ref=None):
   """Manager tick. True means this request is handled/deferred, not a download."""
   if not params.get_bool('IsOffroad') or params.get_bool('IsEngaged'):
     return True
@@ -283,11 +298,20 @@ def process_pending_selection(params):
   request = _record(params, REQUEST_KEY)
   if not request:
     return False
+  if request.get('ref') == DEFAULT_REF and request.get('source') == 'qcom' and params.get(SLOTS['chestnut']):
+    # Resetting the small slot with a custom big model needs the same
+    # implicit standby as a big-first install. Keep the previous pair meanwhile.
+    with _lock(params):
+      if not _current(params, request) or standby_ref is None:
+        return True
+      request['ref'] = standby_ref()
+      _put(params, REQUEST_KEY, request)
   if request.get('ref') != DEFAULT_REF:
     # DownloadRef clears on reboot/road transition; only a persisted explicit
     # request may restore it. No request means no automatic model reselection.
-    if params.get('ModelManager_DownloadRef') != request.get('ref'):
-      _put(params, 'ModelManager_DownloadRef', request['ref'])
+    with _lock(params):
+      if _current(params, request) and params.get('ModelManager_DownloadRef') != request.get('ref'):
+        _put(params, 'ModelManager_DownloadRef', request['ref'])
     return False
   with _lock(params):
     if not _current(params, request):
@@ -309,35 +333,55 @@ def process_pending_selection(params):
   return True
 
 
-def complete_ordinary_selection(params, source, bundle_dict, expected_ref):
+def complete_ordinary_selection(params, source, bundle_dict, expected_ref, *, request_id, standby=None):
   """Called only after manager SHA checks; refuses stale or on-road completion."""
+  from openpilot.sunnypilot.models.helpers import _parse_active_bundle, bundle_ready, chestnut_present, get_selected_bundle, runner_for_slots
+
   if source not in SLOTS or not isinstance(bundle_dict, dict) or is_retired_bundle(bundle_dict) or bundle_dict.get('ref') != expected_ref:
     raise ModelSelectionError('Ordinary model completion identity mismatch')
   if params.get('ModelManager_DownloadRef') != expected_ref:
     return False
   if not params.get_bool('IsOffroad') or params.get_bool('IsEngaged'):
-    report_download_state(params, expected_ref, 'pending', 'Downloaded; waiting for a genuine off-road transition.')
+    report_download_state(params, expected_ref, 'pending', 'Downloaded; waiting for a genuine off-road transition.', request_id=request_id)
     return False
   try:
     require_offroad(params)
   except ModelSelectionError as error:
-    report_download_state(params, expected_ref, 'pending', str(error))
+    report_download_state(params, expected_ref, 'pending', str(error), request_id=request_id)
     return False
   with _lock(params):
     request = _record(params, REQUEST_KEY)
+    if request.get('id') != request_id or params.get('ModelManager_DownloadRef') != expected_ref:
+      return False
     if request and (request.get('ref') != expected_ref or request.get('source') != source):
       return False
     if not request:
-      # Upstream may prepare the ordinary small fallback when its slot is empty.
+      # Background recovery may fill an empty slot or repair the same preference.
       # A bare/background big download is not an explicit selection request.
-      if source != 'qcom' or params.get(SLOTS['qcom']):
+      if source != 'qcom' or _selected_ref(params, 'qcom') not in (DEFAULT_REF, expected_ref):
         _put(params, 'ModelManager_DownloadRef', None)
         return False
       request = {'schema': 1, 'id': uuid.uuid4().hex, 'source': source, 'ref': expected_ref, 'phase': 'pending', 'origin': 'manager'}
+    # Validate the pair before publishing either slot. Reusing a saved
+    # standby must not rewrite its metadata or replace the user's choice.
+    selected = _parse_active_bundle(bundle_dict)
+    if not bundle_ready(selected):
+      raise ModelSelectionError('Selected driving model is incomplete or incompatible')
+    changes = {}
+    if source == 'chestnut':
+      big = selected
+      small = get_selected_bundle(params, 'qcom')
+      if standby is not None and small is None:
+        small = _parse_active_bundle(standby)
+        changes[SLOTS['qcom']] = standby
+      if not bundle_ready(small):
+        raise ModelSelectionError('QCOM standby is incomplete or incompatible')
+    else:
+      small, big = selected, get_selected_bundle(params, 'chestnut')
+    changes[SLOTS[source]] = bundle_dict
+    changes['ModelRunnerTypeCache'] = runner_for_slots(small, big, chestnut_present())
+    if request_id is None:
       _put(params, REQUEST_KEY, request)
-    # The next drive can start before the manager's next validation tick. Let
-    # startup derive the runner from the new slot, never from the previous model.
-    changes = {SLOTS[source]: bundle_dict, 'ModelRunnerTypeCache': None}
   return _commit(params, request, changes)
 
 

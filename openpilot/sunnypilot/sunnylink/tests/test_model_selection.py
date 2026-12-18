@@ -9,7 +9,8 @@ from unittest.mock import patch
 import pytest
 
 from openpilot.common.params import Params
-from openpilot.sunnypilot.models import selection
+from openpilot.sunnypilot.models import helpers, selection
+from openpilot.sunnypilot.models.tests.bundles import installed_bundle
 from openpilot.sunnypilot.models.fetcher import ModelFetcher, get_cached_bundles
 from openpilot.sunnypilot.models.upstream_chestnut import OPTIONAL_MODELS
 from openpilot.sunnypilot.sunnylink import model_selection as bridge
@@ -177,24 +178,29 @@ def test_catalog_refresh_keeps_selected_or_downloading_pinned_file(params, offro
     assert params.get(key) == before.get(key)
 
 
-def test_rpc_download_waits_for_offroad_and_rejects_stale_completion(rpc_device, offroad):
+def test_rpc_download_waits_for_offroad_and_rejects_stale_completion(rpc_device, offroad, tmp_path, monkeypatch):
   p, rpc = rpc_device.params, rpc_device.rpc
   first, later = OPTIONAL_MODELS
+  monkeypatch.setattr(helpers.Paths, 'model_root', lambda: str(tmp_path))
+  monkeypatch.setattr(helpers, 'chestnut_present', lambda: True)
+  p.put(selection.SLOTS['qcom'], installed_bundle(tmp_path, 'ordinary-small'), block=True)
+  big = installed_bundle(tmp_path, later.ref)
   previous = {key: p.get(key) for key in selection.SELECTION_KEYS}
   rpc.saveParams({'ModelManager_DownloadRef': wire(first.ref)})
   current = selection.selection_status(p)['revision']
   rpc.saveParams({'ModelManager_DownloadRef': wire(later.ref), bridge.REVISION_KEY: wire(current)})
   with pytest.raises(selection.ModelSelectionError, match="changed"):
     rpc.saveParams({'ModelManager_DownloadRef': wire(''), bridge.REVISION_KEY: wire(current)})
-  assert not selection.complete_ordinary_selection(p, 'chestnut', {'ref': first.ref}, first.ref)
+  pending = selection.selection_status(p)['request_id']
+  assert not selection.complete_ordinary_selection(p, 'chestnut', {'ref': first.ref}, first.ref, request_id=current)
   p.put_bool('IsOffroad', False, block=True)
-  assert not selection.complete_ordinary_selection(p, 'chestnut', {'ref': later.ref}, later.ref)
+  assert not selection.complete_ordinary_selection(p, 'chestnut', big, later.ref, request_id=pending)
   assert previous == {key: p.get(key) for key in selection.SELECTION_KEYS}
   p.put_bool('IsOffroad', True, block=True)
-  assert selection.complete_ordinary_selection(p, 'chestnut', {'ref': later.ref}, later.ref)
-  assert p.get(selection.SLOTS['chestnut']) == {'ref': later.ref}
+  assert selection.complete_ordinary_selection(p, 'chestnut', big, later.ref, request_id=pending)
+  assert p.get(selection.SLOTS['chestnut']) == big
   assert p.get(selection.SLOTS['qcom']) == previous[selection.SLOTS['qcom']]
-  assert p.get('ModelRunnerTypeCache') is None
+  assert p.get('ModelRunnerTypeCache') == helpers.ModelManager.Runner.tinygrad
 
 
 def test_rpc_default_requires_preparation_and_preserves_other_slot(rpc_device, offroad):
