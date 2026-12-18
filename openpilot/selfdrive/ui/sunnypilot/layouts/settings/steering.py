@@ -7,6 +7,8 @@ See the LICENSE.md file in the root directory for more details.
 from opendbc.car.structs import car
 from enum import IntEnum
 
+from openpilot.selfdrive.ui.sunnypilot.layouts.settings.insight_angle import ANGLE_DESCRIPTION, ANGLE_SETTINGS, can_edit, saved_value
+from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps import atm_settings
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.sunnypilot.widgets.list_view import toggle_item_sp, simple_button_item_sp, option_item_sp, LineSeparatorSP
@@ -97,7 +99,21 @@ class SteeringLayout(Widget):
       description=""
     )
 
+    self._angle_mode = toggle_item_sp(
+      title="Angle Mode", description=ANGLE_DESCRIPTION, initial_state=atm_settings.requested(ui_state.params),
+      callback=self._set_angle_mode)
+    self._angle_mode.set_visible(lambda: atm_settings.insight_angle_image(ui_state.CP))
+    self._angle_settings = []
+    for setting in ANGLE_SETTINGS:
+      item = option_item_sp(setting.title, setting.key, 0, setting.maximum, description=setting.description,
+                            value_change_step=setting.step, enabled=lambda s=setting: can_edit(s, ui_state),
+                            label_callback=lambda value, unit=setting.unit: f"{value} {unit}")
+      item.set_visible(lambda: atm_settings.tuning_available(ui_state.CP))
+      self._angle_settings.append(item)
+
     items = [
+      self._angle_mode,
+      *self._angle_settings,
       self._mads_toggle,
       self._mads_settings_button,
       LineSeparatorSP(40),
@@ -113,6 +129,10 @@ class SteeringLayout(Widget):
       self._nnlc_toggle,
     ]
     return items
+
+  def _set_angle_mode(self, enabled):
+    if atm_settings.insight_angle_image(ui_state.CP):
+      ui_state.params.put_bool(atm_settings.ANGLE_MODE_PARAM, enabled, block=True)
 
   def _set_current_panel(self, panel: PanelType):
     self._current_panel = panel
@@ -157,3 +177,6 @@ class SteeringLayout(Widget):
   def show_event(self):
     self._set_current_panel(PanelType.STEERING)
     self._scroller.show_event()
+    self._angle_mode.action_item.set_state(atm_settings.requested(ui_state.params))
+    for setting, item in zip(ANGLE_SETTINGS, self._angle_settings, strict=True):
+      item.action_item.current_value = saved_value(ui_state.params, setting)
