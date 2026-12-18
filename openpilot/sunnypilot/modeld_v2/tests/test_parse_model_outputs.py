@@ -75,17 +75,13 @@ class TestParseModelOutputs(OpenpilotTestCase):
     lead_shape = (ModelConstants.LEAD_MHP_SELECTION, ModelConstants.LEAD_TRAJ_LEN, ModelConstants.LEAD_WIDTH)
     means = np.arange(np.prod(lead_shape), dtype=np.float32).reshape(lead_shape)
     log_stds = np.linspace(-3, 3, means.size, dtype=np.float32).reshape(lead_shape)
-    parsed = Parser().parse_outputs({"lead": np.concatenate([means.ravel(), log_stds.ravel()])[None]})
+    raw = np.concatenate([means.ravel(), log_stds.ravel()])[None]
+    standard = Parser().parse_outputs({"lead": raw.copy()})
+    parsed = Parser(insight=True).parse_outputs({"lead": raw.copy()})
     np.testing.assert_array_equal(parsed["lead"][0], means)
     np.testing.assert_allclose(parsed["lead_stds"][0], np.exp(log_stds), rtol=1e-6)
-
-  def test_insight_preserves_individual_lead_mean_and_std_pairs(self):
-    # Identical 144 floats have a different interpretation before #2168.
-    raw = np.arange(144, dtype=np.float32)[None] / 50.
-    parsed = Parser(insight=True).parse_outputs({"lead": raw})
-    for idx, block in enumerate(raw.reshape(3, 48)):
-      np.testing.assert_array_equal(parsed['lead'][0, idx], block[:24].reshape(6, 4))
-      np.testing.assert_array_equal(parsed['lead_stds'][0, idx], np.exp(block[24:]).reshape(6, 4))
+    for key in standard:
+      np.testing.assert_array_equal(parsed[key], standard[key])
 
   def test_insight_preserves_weighted_leads(self):
     raw = np.arange(102, dtype=np.float32)[None] / 50.

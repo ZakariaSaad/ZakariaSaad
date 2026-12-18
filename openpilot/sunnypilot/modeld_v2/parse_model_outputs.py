@@ -135,12 +135,7 @@ class Parser:
     if 'lead' in outs:
       lead_shape = (ModelConstants.LEAD_TRAJ_LEN, ModelConstants.LEAD_WIDTH)
       lead_mhp_size = ModelConstants.LEAD_MHP_N * (2 * int(np.prod(lead_shape)) + ModelConstants.LEAD_MHP_SELECTION)
-      if self.insight:
-        # Match the Insight reference before sunnypilot #2168. For Impala's
-        # 144 values it takes each 48-value block as one mean/log-std pair.
-        # Changing the split also changes downstream lead positions and speeds.
-        self.parse_mdn('lead', outs, out_shape=lead_shape)
-      elif outs['lead'].shape[1] == lead_mhp_size:
+      if outs['lead'].shape[1] == lead_mhp_size:
         self.parse_mdn('lead', outs, out_shape=lead_shape, in_N=ModelConstants.LEAD_MHP_N, out_N=ModelConstants.LEAD_MHP_SELECTION)
       else:
         self.parse_mdn('lead', outs, out_shape=(ModelConstants.LEAD_MHP_SELECTION, *lead_shape), in_N=1, out_N=0)
