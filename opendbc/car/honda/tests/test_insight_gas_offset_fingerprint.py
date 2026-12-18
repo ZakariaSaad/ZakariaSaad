@@ -1,7 +1,7 @@
 import pytest
 
 from opendbc.car import car_helpers, gen_empty_fingerprint
-from opendbc.car.honda.tests.test_insight_atm import eps, startup
+from opendbc.car.honda.tests.insight_helpers import eps, startup
 from opendbc.car.honda.values import CAR, insight_gas_offset_enabled
 from opendbc.car.structs import CarParams
 

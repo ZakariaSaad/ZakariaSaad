@@ -1,6 +1,6 @@
 from opendbc.car import CanBusBase
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.honda.values import (HondaFlags, HONDA_BOSCH_ALT_RADAR, CarControllerParams)
+from opendbc.car.honda.values import (CAR, HondaFlags, insight_gas_offset_enabled, HONDA_BOSCH_ALT_RADAR, CarControllerParams)
 from opendbc.sunnypilot.car.honda.values_ext import HondaFlagsSP
 
 # CAN bus layout with relay
@@ -76,14 +76,20 @@ def create_brake_command(packer, CAN, apply_brake, pump_on, pcm_override, pcm_ca
   return packer.make_can_msg("BRAKE_COMMAND", CAN.pt, values)
 
 
-def create_acc_commands(packer, CAN, enabled, active, accel, gas, stopping_counter, CP):
+def create_acc_commands(packer, CAN, enabled, active, accel, gas, stopping_counter, CP,
+                        gas_force=None, *, insight_gas_offset=False, braking=None):
   commands = []
   min_gas_accel = CarControllerParams.BOSCH_GAS_LOOKUP_BP[0]
 
   control_on = 5 if enabled else 0
-  gas_command = gas if active and accel > min_gas_accel else -30000
   accel_command = accel if active else 0
-  braking = 1 if active and accel < min_gas_accel else 0
+  if gas_force is None:
+    gas_command = gas if active and accel > min_gas_accel else -30000
+    braking = 1 if active and accel < min_gas_accel else 0
+  else:
+    hold_brake = braking is not None and bool(braking) and active
+    gas_command = gas if active and gas_force > 0 and not hold_brake else -30000
+    braking = int(hold_brake if braking is not None else active and gas_force < 0)
   standstill = 1 if active and stopping_counter > 0 else 0
   standstill_release = 1 if active and stopping_counter == 0 else 0
 
@@ -99,10 +105,15 @@ def create_acc_commands(packer, CAN, enabled, active, accel, gas, stopping_count
       "IDLESTOP_ALLOW": stopping_counter > 200,  # allow idle stop after 4 seconds (50 Hz)
     })
   else:
+    # Both names address the same signed word; only the experimental TX signal has a +128 physical offset.
+    # Use the original signal for inactive gas, including brake handoffs and the exact -30000 sentinel.
+    shift_gas = (insight_gas_offset and gas_force is not None and enabled and standstill_release and gas_force > 0 and 0 <= gas_command <= 2200
+                 and CAN.pt == 1 and insight_gas_offset_enabled(CP))
+    gas_signal = "INSIGHT_GAS_COMMAND_OFFSET" if shift_gas else "GAS_COMMAND"
     acc_control_values.update({
       # setting CONTROL_ON causes car to set POWERTRAIN_DATA->ACC_STATUS = 1
       "CONTROL_ON": control_on,
-      "GAS_COMMAND": gas_command,  # used for gas
+      gas_signal: gas_command,
       "BRAKE_LIGHTS": braking,
       "BRAKE_REQUEST": braking,
       "STANDSTILL_RELEASE": standstill_release,
@@ -118,6 +129,14 @@ def create_acc_commands(packer, CAN, enabled, active, accel, gas, stopping_count
 
   commands.append(packer.make_can_msg("ACC_CONTROL", CAN.pt, acc_control_values))
   return commands
+
+
+def create_atm_steering_control(packer, CAN, target, marker):
+  # The v3 ECU interprets DRIVE or STANDBY only with the stock torque-request bit clear.
+  values = {"STEER_TORQUE": target, "STEER_TORQUE_REQUEST": 0,
+            "STEER_CONTROL_ARM": (marker >> 2) & 3, "STEER_CONTROL_ARM_B6": (marker >> 6) & 1,
+            "DRIVER_OVERRIDE": (marker >> 1) & 1, "ANGLE_STANDBY": marker & 1}
+  return packer.make_can_msg("STEERING_CONTROL", CAN.lkas, values)
 
 
 def create_steering_control(packer, CAN, apply_torque, lkas_active, tja_control):
@@ -155,8 +174,8 @@ def create_acc_hud(packer, bus, CP, enabled, pcm_speed, pcm_accel, hud_control, 
 
   if CP.flags & HondaFlags.BOSCH:
     acc_hud_values['ACC_ON'] = int(enabled)
-    acc_hud_values['FCM_OFF'] = 1
-    acc_hud_values['FCM_OFF_2'] = 1
+    acc_hud_values['FCM_OFF'] = int(CP.carFingerprint != CAR.HONDA_INSIGHT)
+    acc_hud_values['FCM_OFF_2'] = int(CP.carFingerprint != CAR.HONDA_INSIGHT)
   else:
     # Shows the distance bars, TODO: stock camera shows updates temporarily while disabled
     acc_hud_values['ACC_ON'] = int(enabled)

@@ -141,3 +141,27 @@ def test_insight_feedback_and_command():
   assert update(0x15, 8.0)[2][2] == V3_DRIVE
   cc.latActive = False
   assert update(0x15, 8.0)[2][:3] == bytes((0, 0, V3_STANDBY))
+
+
+@pytest.mark.parametrize("alpha", [False, True])
+def test_atm_off_uses_pid_torque_commands(alpha, tmp_path, monkeypatch):
+  monkeypatch.setenv("PARAMS_ROOT", str(tmp_path))
+  cp, sp = startup([eps()], setting=False, alpha=alpha)
+  ci = CarInterface(cp, sp)
+  assert ci.CC.angle_sender is None and not ci.CS.eps_cal_status.enabled
+  cc = structs.CarControl(enabled=True, latActive=True)
+  cc.actuators.torque = 1.
+  cc.actuators.steeringAngleDeg = 18.
+  normalized = 0.
+  for tick in range(1, 37):
+    now = tick * 10_000_000
+    ci.update([(now, [])])
+    cc.latActive = tick < 36
+    applied, output = ci.apply(cc.as_reader(), structs.CarControlSP(), now)
+    [(data, bus)] = [(data, bus) for address, data, bus in output if address == 0xE4]
+    assert bus == CanBus(cp).lkas
+    normalized = min(normalized + .03, 1.)
+    expected = int(-3840 * normalized)
+    assert applied.torqueOutputCan == expected
+    assert int.from_bytes(data[:2], "big", signed=True) == (expected if cc.latActive else 0)
+    assert data[2] == (0x80 if cc.latActive else 0)
