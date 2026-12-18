@@ -6,6 +6,21 @@ icon: vehicle
 order: 99
 kind: vehicle
 sections:
+- id: honda
+  title: Honda / Acura Settings
+  description: ''
+  items:
+  - key: HondaEnforceStockLongitudinal
+    widget: toggle
+    needs_onroad_cycle: true
+    title: 'Honda Insight: Enforce Factory Longitudinal Control'
+    description: Use factory Honda ACC on the next drive. Change while parked.
+    visibility:
+    - type: capability
+      field: honda_insight
+      equals: true
+    enablement:
+    - $ref: '#/macros/not_engaged'
 - id: hyundai
   title: Hyundai / Kia / Genesis Settings
   description: ''

@@ -34,6 +34,8 @@ import openpilot.cereal.messaging as messaging
 from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL, DEFAULT_BIG_MODEL
 from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import update_car_list_param
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
+from openpilot.sunnypilot.sunnylink import model_selection
+from openpilot.sunnypilot.sunnylink.utils import _convert_param_to_type
 from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, get_param_as_byte, save_param_from_base64_encoded_string
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities, CAPABILITY_LABELS, CAR_CAPABILITY_FIELDS
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import generate_schema
@@ -65,7 +67,9 @@ BLOCKED_PARAMS = {
   "HasAcceptedTermsSP",
   "OnroadCycleRequested",      # Prevent remote cycle trigger
   "ParamsVersion",         # Device-managed version counter
-}
+  "IsOffroad", "IsEngaged", "CarParams", "CarParamsPersistent", "CarParamsSP", "CarParamsSPPersistent",
+  "HondaInsightGasOffset", "HondaInsightGasOffsetSession", "HondaInsightGasOffsetLearners",
+} | model_selection.PROTECTED_KEYS
 
 
 def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
@@ -215,16 +219,20 @@ def getParams(params_keys: list[str], compression: bool = False) -> str | dict[s
       ParamKeyType.BYTES.value: b"",
     }
 
-    param_keys_validated = [key for key in params_keys if key in available_keys]
+    requested = list(params_keys)
+    if any(key.startswith('ModelManager_') for key in requested):
+      requested.extend((model_selection.STATUS_KEY, model_selection.REVISION_KEY))
+    param_keys_validated = [key for key in dict.fromkeys(requested) if key in available_keys]
     params_dict: dict[str, list[dict[str, str | bool | int]]] = {"params": []}
     for key in param_keys_validated:
-      value = get_param_as_byte(key)
+      value = get_param_as_byte(key, params=params)
       if value is None:
-        value = get_param_as_byte(key, get_default=True)
+        value = get_param_as_byte(key, params=params, get_default=True)
       if value is None:
         param_type = params.get_type(key)
         value = zero_values.get(param_type.value, b"")
 
+      value = model_selection.project_get_param(params, key, value) or b""
       params_dict["params"].append({
         "key": key,
         "value": base64.b64encode(gzip.compress(value) if compression else value).decode('utf-8'),
@@ -243,7 +251,17 @@ def getParams(params_keys: list[str], compression: bool = False) -> str | dict[s
 
 @dispatcher.add_method(params_to_update=dict_of(PARAM_KEY, BASE64), compression=boolean)
 def saveParams(params_to_update: dict[str, str], compression: bool = False) -> None:
-  for key, value in params_to_update.items():
+  pending = dict(params_to_update)
+  model_keys = model_selection.WRITE_KEYS.intersection(pending)
+  if model_keys:
+    updates = {}
+    for key in model_keys:
+      raw = base64.b64decode(pending.pop(key), validate=True)
+      if compression:
+        raw = gzip.decompress(raw)
+      updates[key] = _convert_param_to_type(raw, params.get_type(key))
+    model_selection.apply_remote_model_settings(params, updates)
+  for key, value in pending.items():
     # disallow modifications to blocked parameters
     if key in BLOCKED_PARAMS:
       cloudlog.warning(f"sunnylinkd.saveParams.blocked: Attempted to modify blocked parameter '{key}'")

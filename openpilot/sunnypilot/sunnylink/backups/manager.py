@@ -191,6 +191,8 @@ class BackupManagerSP:
 
   def _apply_config(self, config_data: dict[str, str]) -> None:
     """Applies configuration data from a backup, but only for parameters marked as backupable."""
+    from openpilot.sunnypilot.sunnylink.model_selection import model_restore_settings
+    config_data = model_restore_settings(self.params, config_data)
     backupable_params = [k.decode('utf-8') for k in self.params.all_keys(ParamKeyFlag.BACKUP)]
     backupable_set_lower = {p.lower() for p in backupable_params}
 

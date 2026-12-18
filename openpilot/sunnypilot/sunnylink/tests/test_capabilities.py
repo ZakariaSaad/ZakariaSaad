@@ -106,3 +106,21 @@ class TestCapabilitiesShape(OpenpilotTestCase):
     assert isinstance(caps["brand"], str)
     assert isinstance(caps["steer_control_type"], str)
     assert isinstance(caps["device_type"], str)
+
+
+def test_insight_stock_setting_requires_identified_insight(tmp_path):
+  from opendbc.car.honda.values import CAR
+  from opendbc.car.structs import car
+  from openpilot.common.params import Params
+  params = Params(str(tmp_path / 'params'))
+  params.put_bool('AlphaLongitudinalEnabled', True, block=True)
+  params.put_bool('HondaEnforceStockLongitudinal', True, block=True)
+  assert generate_capabilities(params)['honda_insight'] is False
+  for fingerprint in (CAR.HONDA_CIVIC, CAR.HONDA_INSIGHT):
+    cp = car.CarParams.new_message(brand='honda', carFingerprint=fingerprint, alphaLongitudinalAvailable=True)
+    params.put('CarParamsPersistent', cp.to_bytes(), block=True)
+    capabilities = generate_capabilities(params)
+    assert capabilities['honda_insight'] == capabilities['stock_longitudinal'] == (fingerprint == CAR.HONDA_INSIGHT)
+    assert capabilities['has_longitudinal_control'] == (fingerprint != CAR.HONDA_INSIGHT)
+  params.put('CarPlatformBundle', {'brand': 'honda', 'platform': str(CAR.HONDA_CIVIC)}, block=True)
+  assert generate_capabilities(params)['honda_insight'] is False

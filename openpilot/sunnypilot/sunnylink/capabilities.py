@@ -8,6 +8,7 @@ import json
 
 from openpilot.cereal import custom, messaging
 from opendbc.car.structs import car
+from opendbc.car.honda.values import CAR as HONDA_CAR
 from opendbc.car.hyundai.values import CAR as HYUNDAI_CAR, UNSUPPORTED_LONGITUDINAL_CAR
 from opendbc.car.subaru.values import CAR as SUBARU_CAR, SubaruFlags
 from opendbc.car.toyota.values import CAR as TOYOTA_CAR, ToyotaFlags
@@ -42,6 +43,7 @@ CAPABILITY_FIELDS = (
   "has_stop_and_go",
   "stock_longitudinal",
   "device_type",
+  "honda_insight",
   "subaru_has_sng",
   "hyundai_alpha_long_available",
   "toyota_enhanced_bsm_available",
@@ -67,6 +69,7 @@ CAPABILITY_LABELS: dict[str, str] = {
   "has_stop_and_go": "Stop and Go",
   "stock_longitudinal": "stock longitudinal",
   "device_type": "Device type",
+  "honda_insight": "Honda Insight",
   "subaru_has_sng": "Subaru Stop-and-Go available",
   "hyundai_alpha_long_available": "Hyundai Alpha Longitudinal available",
   "toyota_enhanced_bsm_available": "Toyota Enhanced BSM available",
@@ -88,6 +91,7 @@ CAR_CAPABILITY_FIELDS = (
   "has_bsm",
   "tesla_has_vehicle_bus",
   "has_stop_and_go",
+  "honda_insight",
   "subaru_has_sng",
   "hyundai_alpha_long_available",
   "toyota_tss2",
@@ -223,6 +227,12 @@ def generate_capabilities(params: Params | None = None) -> dict:
   if CP is not None:
     caps["has_bsm"] = has_bsm(CP, CP_SP)
 
+  if caps["brand"] == "honda" and CP is not None and CP.carFingerprint == HONDA_CAR.HONDA_INSIGHT:
+    caps["honda_insight"] = not bundle or bundle_platform == CP.carFingerprint
+    if caps["honda_insight"]:
+      caps["stock_longitudinal"] = params.get_bool("HondaEnforceStockLongitudinal")
+      if caps["stock_longitudinal"]:
+        caps["has_longitudinal_control"] = False
   _resolve_brand_capabilities(caps, bundle_platform, CP)
 
   return caps
