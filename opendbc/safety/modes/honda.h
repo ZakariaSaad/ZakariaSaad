@@ -2,6 +2,7 @@
 #define SAFETY_MODES_HONDA_H
 
 #include "opendbc/safety/declarations.h"
+#include "opendbc/safety/modes/honda_insight_angle.h"
 
 // All common address checks except SCM_BUTTONS which isn't on one Nidec safety configuration
 #define HONDA_COMMON_NO_SCM_FEEDBACK_RX_CHECKS(pt_bus)                                                                                      \
@@ -75,6 +76,10 @@ static int HONDA_GET_INTERCEPTOR(const CANPacket_t *msg) {
 static void honda_rx_hook(const CANPacket_t *msg) {
   const bool pcm_cruise = ((safety_setup.honda_hw == HONDA_BOSCH) && !safety_setup.honda_bosch_long) || ((safety_setup.honda_hw == HONDA_NIDEC) && !safety_setup.enable_gas_interceptor);
   unsigned int pt_bus = honda_get_pt_bus();
+
+  if (safety_setup.honda_angle_insight && (msg->bus == pt_bus)) {
+    honda_angle_rx(msg);
+  }
 
   // sample speed
   if (msg->addr == 0x158U) {
@@ -273,7 +278,15 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
   }
 
   // STEER: safety check
-  if ((msg->addr == 0xE4U) || (msg->addr == 0x194U)) {
+  if (safety_setup.honda_angle_mode && (msg->addr == 0xE4U)) {
+    if (honda_angle_tx_violation(msg)) {
+      tx = false;
+    }
+  } else if ((msg->addr == 0xE4U) || (msg->addr == 0x194U)) {
+    // A torque-mode Panda must reject every v3 angle marker, even a zero target.
+    if ((msg->addr == 0xE4U) && ((msg->data[2] & 0x0CU) == 0x0CU)) {
+      tx = false;
+    }
     if (!(safety.controls_allowed || safety.controls_allowed_lateral)) {
       bool steer_applied = (msg->data[0] | msg->data[1]) != 0U;
       if (steer_applied) {
@@ -336,6 +349,8 @@ static safety_config honda_nidec_init(uint16_t param) {
   safety_setup.honda_bosch_long = false;
   safety_setup.honda_bosch_radarless = false;
   safety_setup.honda_bosch_canfd = false;
+  safety_setup.honda_angle_mode = false;
+  safety_setup.honda_angle_insight = false;
 
   safety_config ret;
 
@@ -440,6 +455,7 @@ static safety_config honda_bosch_init(uint16_t param) {
   const uint16_t HONDA_PARAM_ALT_BRAKE = 1;
   const uint16_t HONDA_PARAM_RADARLESS = 8;
   const uint16_t HONDA_PARAM_BOSCH_CANFD = 16;
+  const uint16_t HONDA_PARAM_NO_ENGINE_DATA_MSG = 128;
 
   // Bosch radarless has the powertrain bus on bus 0
   static const RxCheck honda_bosch_pt0_rx_checks[] = {
@@ -464,6 +480,10 @@ static safety_config honda_bosch_init(uint16_t param) {
   safety_setup.honda_hw = HONDA_BOSCH;
   safety_setup.honda_bosch_radarless = GET_FLAG(param, HONDA_PARAM_RADARLESS);
   safety_setup.honda_bosch_canfd = GET_FLAG(param, HONDA_PARAM_BOSCH_CANFD);
+  safety_setup.honda_angle_mode = GET_FLAG(param, HONDA_PARAM_MEPS_ANGLE);
+  safety_setup.honda_angle_insight = safety_setup.honda_angle_mode && ((param & HONDA_ANGLE_PROFILE_MASK) == HONDA_ANGLE_PROFILE_INSIGHT) &&
+                                    !safety_setup.honda_bosch_radarless && !safety_setup.honda_bosch_canfd && !GET_FLAG(param, HONDA_PARAM_NO_ENGINE_DATA_MSG);
+  safety.honda_angle_from_wheel = true;
   // Checking for alternate brake override from safety parameter
   safety_setup.honda_alt_brake_msg = GET_FLAG(param, HONDA_PARAM_ALT_BRAKE);
 
@@ -474,7 +494,17 @@ static safety_config honda_bosch_init(uint16_t param) {
 #endif
 
   safety_config ret;
-  if (safety_setup.honda_bosch_radarless || safety_setup.honda_bosch_canfd) {
+  if (safety_setup.honda_angle_insight) {
+    static const RxCheck honda_bosch_angle_rx_checks[] = {
+      HONDA_COMMON_RX_CHECKS(1)
+      {.msg = {{0x6A2, 1, 8, 100U, .max_counter = 3U, .ignore_quality_flag = true}, {0}, {0}}},  // EPS_LINEAR_ANGLE
+      HONDA_ALT_BRAKE_ADDR_CHECK(1)
+    };
+    SET_RX_CHECKS(honda_bosch_angle_rx_checks, ret);
+    if (!safety_setup.honda_alt_brake_msg) {
+      ret.rx_checks_len--;  // BRAKE_MODULE is the optional last entry
+    }
+  } else if (safety_setup.honda_bosch_radarless || safety_setup.honda_bosch_canfd) {
     if (safety_setup.honda_alt_brake_msg) {
       SET_RX_CHECKS(honda_bosch_pt0_alt_brake_rx_checks, ret);
     } else {

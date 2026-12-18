@@ -332,6 +332,9 @@ typedef struct {
   uint32_t honda_brake;
   bool honda_brake_switch_prev;
   bool honda_fwd_brake;
+  bool honda_angle_meas_seen;
+  bool honda_angle_from_wheel;
+  uint32_t honda_angle_meas_ts;
 
   uint8_t hyundai_last_button_interaction;  // button messages since the user pressed an enable button
   bool hyundai_main_button_prev;
@@ -381,6 +384,8 @@ typedef struct {
   bool honda_bosch_long;
   bool honda_bosch_radarless;
   bool honda_bosch_canfd;
+  bool honda_angle_mode;
+  bool honda_angle_insight;
   HondaHw honda_hw;
 
   bool hyundai_ev_gas_signal;
