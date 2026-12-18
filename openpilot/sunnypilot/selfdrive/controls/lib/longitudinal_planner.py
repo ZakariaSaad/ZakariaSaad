@@ -45,16 +45,21 @@ class LongitudinalPlannerSP:
 
     self.output_v_target = 0.
     self.output_a_target = 0.
-    self.stop_hold = StopHold()
+    self.insight = mpc.insight
+    self.stop_hold = None if self.insight else StopHold()
+    self._output_should_stop = False
 
-  # LongitudinalPlanner assigns this every frame: a release shorter than the debounce keeps the stop
+  # Insight follows the three stop votes immediately. Other platforms debounce short releases.
   @property
   def output_should_stop(self) -> bool:
-    return self.stop_hold.should_stop
+    return self._output_should_stop if self.stop_hold is None else self.stop_hold.should_stop
 
   @output_should_stop.setter
   def output_should_stop(self, should_stop: bool) -> None:
-    self.stop_hold.update(should_stop)
+    if self.stop_hold is None:
+      self._output_should_stop = should_stop
+    else:
+      self.stop_hold.update(should_stop)
 
   def update_targets(self, sm: messaging.SubMaster, v_ego: float, a_ego: float, v_cruise: float) -> tuple[float, float]:
     CS = sm['carState']
@@ -93,7 +98,8 @@ class LongitudinalPlannerSP:
       self.curve_speed = NoCurveSpeed() if scc_curves else CurveSpeed(self.dt)
 
   def update(self, sm: messaging.SubMaster) -> None:
-    self._update_curve_speed()
+    if not self.insight:
+      self._update_curve_speed()
 
     self.events_sp.clear()
     self.e2e_alerts_helper.update(sm, self.events_sp)

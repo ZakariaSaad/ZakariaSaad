@@ -28,8 +28,11 @@ def main():
   ldw = LaneDepartureWarning()
   longitudinal_planner = LongitudinalPlanner(CP, CP_SP)
   pm = messaging.PubMaster(['longitudinalPlan', 'driverAssistance', 'longitudinalPlanSP'])
-  sm = messaging.SubMaster(['carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState', 'vehicleParameters',
-                            'liveMapDataSP', 'carStateSP', 'selfdriveStateSP', gps_location_service],
+  services = ['carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState',
+              'liveMapDataSP', 'carStateSP', 'selfdriveStateSP', gps_location_service]
+  if not longitudinal_planner.insight or CP.openpilotLongitudinalControl:
+    services.insert(6, 'vehicleParameters')
+  sm = messaging.SubMaster(services,
                            poll='modelV2', ignore_alive=ignore_services, ignore_avg_freq=ignore_services, ignore_valid=ignore_services)
 
   while True:

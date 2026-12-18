@@ -2,6 +2,8 @@
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
+from openpilot.cereal import log
+from opendbc.car.honda.values import CAR as HONDA
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -36,11 +38,13 @@ def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=A_
 class LongitudinalPlanner(LongitudinalPlannerSP):
   def __init__(self, CP, CP_SP, init_v=0.0, init_a=0.0, dt=DT_MDL):
     self.CP = CP
-    self.mpc = LongitudinalMpc(dt=dt)
+    self.mpc = LongitudinalMpc(dt=dt, insight=CP.carFingerprint == HONDA.HONDA_INSIGHT)
     LongitudinalPlannerSP.__init__(self, self.CP, CP_SP, self.mpc)
     self.fcw = False
     self.dt = dt
-    self.accel_boost = AccelBoost()
+    self.accel_boost = AccelBoost(openpilot_longitudinal=self.insight and self.openpilot_longitudinal)
+    self.model_accel_boost = 0.0
+    self.planning_a_target = init_a
     self.curve_speed = CurveSpeed(dt)
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
@@ -57,12 +61,15 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     v_ego = sm['carState'].vEgo
     personality = sm['selfdriveState'].personality
+    if self.insight and getattr(personality, 'raw', personality) == 3:
+      personality = log.LongitudinalPersonality.relaxed
     v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
     v_cruise = v_cruise_kph * CV.KPH_TO_MS
     a_cruise_min = A_CRUISE_MIN
     if sm['controlsState'].forceDecel:
       v_cruise = 0.0
-      a_cruise_min = A_FORCE_DECEL_MIN
+      if not self.insight:
+        a_cruise_min = A_FORCE_DECEL_MIN
 
     long_control_off = sm['controlsState'].longControlState == LongCtrlState.off
 
@@ -74,8 +81,8 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     if reset_state:
       self.v_desired_filter.x = v_ego
-      self.output_a_target = np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX)
-      self.a_cruise = self.output_a_target
+      self.planning_a_target = np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX)
+      self.a_cruise = self.planning_a_target
       self.accel_boost.reset()
       self.curve_speed.reset()
 
@@ -86,12 +93,12 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     prev_accel_constraint = not (reset_state or sm['carState'].standstill)
 
     # Get new v_cruise and a_target from Smart Cruise Control and Speed Limit Assist
-    prev_output_a_target = self.output_a_target  # the cruise law's lower bound, before update_targets reseeds it
-    v_cruise, self.output_a_target = LongitudinalPlannerSP.update_targets(self, sm, self.v_desired_filter.x, self.output_a_target, v_cruise)
+    prev_output_a_target = self.planning_a_target
+    v_cruise, a_prev = LongitudinalPlannerSP.update_targets(self, sm, self.v_desired_filter.x, self.planning_a_target, v_cruise)
 
     self.mpc.set_weights(prev_accel_constraint, personality=personality)
     if self.CP.openpilotLongitudinalControl:
-      self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
+      self.mpc.set_cur_state(self.v_desired_filter.x, a_prev)
       self.mpc.update(sm['modelV2'], sm['radarState'], personality=personality)
     else:
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
@@ -106,31 +113,44 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     if self.fcw:
       cloudlog.info("FCW triggered")
 
-    # Save starting point for next iteration
-    a_prev = self.output_a_target
-
-    action_t =  self.CP.longitudinalActuatorDelay + DT_MDL
+    action_t = self.CP.longitudinalActuatorDelay + DT_MDL
     output_a_target_mpc = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
                                               action_t=action_t)
     output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
-    curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
+    # Insight checks the current SCC Vision preference, refreshed by update_targets above.
+    if self.insight and (not self.openpilot_longitudinal or self.scc.vision.enabled):
+      self.curve_speed.reset()
+      curve_offset = 0.
+    else:
+      curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
-    self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, prev_output_a_target, self.dt, a_cruise_min)
+    if self.insight:
+      # Reference cruise uses the measured speed and limits jerk around its own previous demand.
+      self.a_cruise = get_cruise_accel(v_cruise, v_ego, self.a_cruise, self.a_cruise, self.dt)
+    else:
+      self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, prev_output_a_target, self.dt, a_cruise_min)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
-    output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+    boosted_model_accel = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+    if self.insight:
+      # Keep the nominal MPC seed and filter evolution independent of the low-speed approach guard.
+      self.planning_a_target = np.clip(min(output_a_target_mpc, self.a_cruise, boosted_model_accel), ACCEL_MIN, ACCEL_MAX)
+      boosted_model_accel = self.accel_boost.limit_approach_boost(sm, output_a_target_e2e, boosted_model_accel)
+      self.model_accel_boost = boosted_model_accel - output_a_target_e2e
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
-                  (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
+                  (boosted_model_accel, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
 
-    self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
+    if not self.insight:
+      self.planning_a_target = self.output_a_target
+    self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.planning_a_target + a_prev) / 2.0
 
   def publish(self, sm, pm):
     plan_send = messaging.new_message('longitudinalPlan')
@@ -146,11 +166,13 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     longitudinalPlan.accels = self.a_desired_trajectory.tolist()
     longitudinalPlan.jerks = self.j_desired_trajectory.tolist()
 
-    longitudinalPlan.hasLead = sm['radarState'].leadOne.present or sm['radarState'].leadTwo.present
+    longitudinalPlan.hasLead = sm['radarState'].leadOne.present or (not self.insight and sm['radarState'].leadTwo.present)
     longitudinalPlan.longitudinalPlanSource = self.mpc.source
     longitudinalPlan.fcw = self.fcw
 
     longitudinalPlan.aTarget = float(self.output_a_target)
+    if self.insight:
+      longitudinalPlan.deprecated.accelBoost = float(self.model_accel_boost)
     longitudinalPlan.shouldStop = bool(self.output_should_stop)
     longitudinalPlan.allowBrake = True
 
