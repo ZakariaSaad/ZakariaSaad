@@ -37,13 +37,13 @@ class CameraOffsetHelper:
   def set_offset(self, offset):
     self.camera_offset = offset
 
-  def load_offset(self, params):
+  def load_offset(self, params, *, ramp_from_zero=False):
     offset = params.get("CameraOffset", return_default=True)
     if offset is None or not np.isfinite(offset) or abs(offset) > MAX_CAMERA_OFFSET + 1e-6:  # older sunnypilot stored whole centimeters
       offset = 0.0
       params.put("CameraOffset", offset)
     self.set_offset(offset)
-    if not self._initialized:
+    if not self._initialized and not ramp_from_zero:
       self.actual_camera_offset = self.camera_offset
       self._initialized = True
 

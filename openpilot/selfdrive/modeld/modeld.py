@@ -40,6 +40,9 @@ from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.selfdrive.modeld.turn_signals import fresh_turn_signal_active
+from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.atm_settings import selected as insight_atm_selected
+from openpilot.selfdrive.controls.lib import honda_angle_timing
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
@@ -58,7 +61,8 @@ BIG_MODEL_TIMEOUT = 60
 
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
-                          lat_action_t: float, long_action_t: float, v_ego: float) -> log.ModelDataV2.Action:
+                          lat_action_t: float, long_action_t: float, v_ego: float, *,
+                          turn_signal_active: bool = False, atm_angle_mode: bool = False, insight: bool = False) -> log.ModelDataV2.Action:
   if 'action' not in model_output:
     plan = model_output['plan'][0]
     desired_accel = get_accel_from_plan(plan[:,Plan.VELOCITY][:,0],
@@ -72,11 +76,12 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
                                                 lat_action_t)
   else:
     desired_accel = model_output['action'][0,1]
-    desired_curvature = model_output['action'][0,0] / (max(2.5, v_ego))**2
+    desired_curvature = model_output['action'][0,0] / (max(1.0 if turn_signal_active else 2.5, v_ego))**2
   stop = should_stop(v_ego, desired_accel)
   desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, LONG_SMOOTH_SECONDS)
-  if v_ego > MIN_LAT_CONTROL_SPEED:
-    desired_curvature = smooth_value(desired_curvature, prev_action.desiredCurvature, LAT_SMOOTH_SECONDS)
+  if v_ego > (0.6 if insight and not turn_signal_active else MIN_LAT_CONTROL_SPEED):
+    smoothing = honda_angle_timing.LAT_SMOOTH_SECONDS if atm_angle_mode else LAT_SMOOTH_SECONDS
+    desired_curvature = smooth_value(desired_curvature, prev_action.desiredCurvature, smoothing)
   else:
     desired_curvature = prev_action.desiredCurvature
 
@@ -348,13 +353,16 @@ def main(demo=False):
   else:
     CP = messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
   cloudlog.info("modeld got CarParams: %s", CP.brand)
+  insight = CP.carFingerprint == 'HONDA_INSIGHT'
+  atm_angle_mode = insight_atm_selected(CP)
+  atm_lookahead = honda_angle_timing.manual_lookahead(params) if atm_angle_mode else None
 
   # TODO this needs more thought, use .2s extra for now to estimate other delays
   # TODO Move smooth seconds to action function
   long_delay = CP.longitudinalActuatorDelay + LONG_SMOOTH_SECONDS
   prev_action = log.ModelDataV2.Action()
 
-  DH = DesireHelper()
+  DH = DesireHelper(insight=insight)
   RELC = RoadEdgeLaneChangeController()
 
   while True:
@@ -429,6 +437,9 @@ def main(demo=False):
     frame_delay = DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
     action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
     lat_action_t = lat_delay + frame_delay + action_delay
+    if atm_angle_mode:
+      timed_head = 'action' in model.output_slices and 'action_t' in model.npy
+      model.lat_delay, lat_action_t = honda_angle_timing.model_times(sm["lateralDelay"].lateralDelay, frame_delay, action_delay, atm_lookahead, timed_head)
     long_action_t = long_delay + frame_delay + action_delay
     inputs: dict[str, np.ndarray] = {
       'desire_pulse': vec_desire,
@@ -465,7 +476,8 @@ def main(demo=False):
 
       if not sm['carControl'].latActive:
         prev_action.desiredCurvature = sm['controlsState'].curvature
-      action = get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego)
+      action = get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
+                                     turn_signal_active=insight and fresh_turn_signal_active(sm), atm_angle_mode=atm_angle_mode, insight=insight)
       prev_action = action
       fill_model_msg(modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
