@@ -47,13 +47,18 @@ class AccelBoost:
 
   def limit_approach_boost(self, sm, model_accel, boosted_accel):
     cs = sm['carState']
-    if (not self.openpilot_longitudinal or not sm['carControl'].longActive or cs.standstill or cs.vEgo <= 0.
-        or cs.gasPressed or cs.brakePressed or sm['modelV2'].action.desiredAcceleration > 0.):
+    active = self.openpilot_longitudinal and sm['carControl'].longActive and not cs.gasPressed and not cs.brakePressed
+    requested = sm['modelV2'].action.desiredAcceleration
+    if not active or cs.standstill or cs.vEgo <= 0. or requested > 0.:
       self.decelerating_approach = False
     elif cs.vEgo > 5.0 * CV.MPH_TO_MS:
       self.decelerating_approach = cs.aEgo < 0.
     elif self.decelerating_approach:
-      # Keep a rolling approach through the low-speed band while the model still asks to decelerate.
-      # Measured acceleration can turn positive when the existing bias overcomes the model.
+      # Keep the existing rolling approach protection, including a zero request.
+      return model_accel
+
+    # A restart may never arm the rolling approach guard. Keep the model's
+    # deceleration even if the longer-horizon plan still carries launch bias.
+    if active and cs.vEgo <= 5.0 * CV.MPH_TO_MS and requested < 0.:
       return model_accel
     return boosted_accel

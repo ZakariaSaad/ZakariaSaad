@@ -38,8 +38,8 @@ def test_only_additive_boost_is_suppressed_at_inclusive_limit(unboosted):
 
 @pytest.mark.parametrize('service,field,value', [
   ('carState', 'gasPressed', True), ('carState', 'brakePressed', True),
-  ('carControl', 'longActive', False), ('carState', 'standstill', True),
-  ('carState', 'vEgo', 5.001 * CV.MPH_TO_MS), ('carState', 'vEgo', 0.),
+  ('carControl', 'longActive', False),
+  ('carState', 'vEgo', 5.001 * CV.MPH_TO_MS),
 ])
 def test_existing_boost_outside_approach_and_on_override(service, field, value):
   sm, boost = approaching()
@@ -103,13 +103,20 @@ def test_established_approach_survives_acceleration_until_release(reset):
     else:
       setattr(sm['carState'], reset, True)
     model = sm['modelV2'].action.desiredAcceleration
-    assert apply_boost(boost, sm, model, 0.) > model
+    result = apply_boost(boost, sm, model, 0.)
+    if reset == 'standstill':
+      assert result == model
+    else:
+      assert result > model
     sm['carControl'].longActive = True
     sm['modelV2'].action.desiredAcceleration = -.01
     sm['carState'].standstill = sm['carState'].gasPressed = sm['carState'].brakePressed = False
-  # A fresh low-speed launch or creep cannot rearm the guard inside the band.
+  # A reset clears the approach latch, but a fresh deceleration is still protected.
   sm['carState'].aEgo = -.1
-  assert apply_boost(boost, sm, -.01, 0.) > -.01
+  assert not boost.decelerating_approach
+  assert apply_boost(boost, sm, -.01, 0.) == -.01
+  sm['modelV2'].action.desiredAcceleration = 0.
+  assert apply_boost(boost, sm, 0., 0.) > 0.
 
 
 def test_above_threshold_boosts_normally_and_arms_only_during_deceleration():
@@ -119,7 +126,8 @@ def test_above_threshold_boosts_normally_and_arms_only_during_deceleration():
   assert apply_boost(boost, sm, -.01, 0.) > 0.
   sm['carState'].vEgo = 2.
   sm['carState'].aEgo = -.1
-  assert apply_boost(boost, sm, -.01, 0.) > 0.
+  assert not boost.decelerating_approach
+  assert apply_boost(boost, sm, -.01, 0.) == -.01
 
 
 def test_output_limit_preserves_next_mpc_and_reported_candidates(tmp_path, monkeypatch):
@@ -155,3 +163,27 @@ def test_output_limit_preserves_next_mpc_and_reported_candidates(tmp_path, monke
     else:
       assert active.output_a_target == baseline.output_a_target
       assert active.model_accel_boost == baseline.model_accel_boost
+
+
+@pytest.mark.parametrize('speed,request_accel', [(0., -.176), (.6, -.103), (.84, -.003), (1.26, -.017), (5. * CV.MPH_TO_MS, -.239)])
+def test_restart_preserves_negative_model_candidate(speed, request_accel, tmp_path, monkeypatch):
+  monkeypatch.setenv('PARAMS_ROOT', str(tmp_path))
+  sm = Messages(model_message(speed=8., accel=.2), speed=speed)
+  sm['selfdriveState'].personality = 'aggressive'
+  sm['carControl'].longActive = True
+  sm['carState'].aEgo = .3
+  control = planner(speed=speed)
+  for _ in range(100):
+    control.update(sm)
+  assert control.model_accel_boost > .29
+  sm['modelV2'].action.desiredAcceleration = request_accel
+  control.update(sm)
+  assert control.accel_boost.bias_filter.x > .29
+  assert control.model_accel_boost == 0.
+  assert control.output_a_target <= sm['modelV2'].action.desiredAcceleration
+  assert not control.accel_boost.decelerating_approach
+
+  # Do not debounce or withhold the next genuine launch.
+  sm['modelV2'].action.desiredAcceleration = .2
+  control.update(sm)
+  assert control.model_accel_boost > .29
