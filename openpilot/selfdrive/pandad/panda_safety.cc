@@ -3,8 +3,8 @@
 #include "common/swaglog.h"
 #include "opendbc/safety/modes/honda_insight_gas_offset.h"
 
-void PandaSafety::observeUptime(uint32_t uptime) {
-  if (last_uptime_ && uptime < *last_uptime_) {
+void PandaSafety::observeHealth(const health_t &health) {
+  if (resets_.observe(health, insight_offset_requested_)) {
     // A board reset can preserve the host connection. Verify its running image again.
     panda_->up_to_date();
     if (insight_offset_requested_) {
@@ -12,7 +12,6 @@ void PandaSafety::observeUptime(uint32_t uptime) {
       safety_configured_ = false;
     }
   }
-  last_uptime_ = uptime;
 }
 
 void PandaSafety::configureSafetyMode(bool is_onroad) {
@@ -24,6 +23,8 @@ void PandaSafety::configureSafetyMode(bool is_onroad) {
       LOGW("got %lu bytes CarParams", car_params[0].size());
       LOGW("got %lu bytes CarParamsSP", car_params[1].size());
       setSafetyMode(car_params);
+      // A firmware refusal configures NO_OUTPUT once. Only a new boot
+      // or an offroad transition can rearm this configuration attempt.
       safety_configured_ = true;
     }
   } else if (!is_onroad) {

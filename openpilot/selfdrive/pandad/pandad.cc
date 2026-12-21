@@ -187,7 +187,7 @@ std::optional<bool> send_panda_states(PubMaster *pm, Panda *panda, PandaSafety &
     can_health[i] = *can_health_opt;
   }
 
-  safety.observeUptime(health.uptime_pkt);
+  safety.observeHealth(health);
 
   if (spoofing_started) {
     health.flags_pkt |= HEALTH_FLAG_IGNITION_LINE;
