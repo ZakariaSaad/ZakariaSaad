@@ -165,6 +165,72 @@ class InsightGasAlphaLearner:
     return float(min(0.4, max(0., alpha + correction)))
 
 
+class InsightGasFactorLearner:
+  # Use the same stability window as bias learning, but only on actual
+  # positive propulsion. Signed coasting is never a gain observation.
+  LEARN_SPEED = 150.
+  MIN_FACTOR, MAX_FACTOR = .1, 3.
+
+  def __init__(self, delay):
+    samples = delay / (2 * DT_CTRL)
+    self.steps = math.floor(samples)
+    self.fraction = samples - self.steps
+    self.history = deque(maxlen=max(InsightGasAlphaLearner.STABLE_SAMPLES, math.ceil(samples) + 1))
+    self.last_frame = -3
+    self.before_max = None
+
+  def reset(self):
+    self.history.clear()
+    self.before_max = None
+
+  def delayed(self, index):
+    value = self.history[-1 - self.steps][index]
+    if self.fraction:
+      value += self.fraction * (self.history[-2 - self.steps][index] - value)
+    return value
+
+  def update(self, frame, factor, request, measured, force, valid, limited, gas_word):
+    if frame != self.last_frame + 2:
+      self.reset()
+    self.last_frame = frame
+    if not valid or limited or gas_word is None or gas_word <= 0 or force <= 0.:
+      self.reset()
+      return factor
+
+    # At high demand never increase beyond the last unsaturated factor.
+    if self.before_max is None or force < CarControllerParams.BOSCH_ACCEL_MAX:
+      self.before_max = factor
+    self.history.append((request, force))
+    if len(self.history) < self.history.maxlen:
+      return factor
+
+    recent = [p[0] for p in list(self.history)[-InsightGasAlphaLearner.STABLE_SAMPLES:]]
+    lo, hi = min(recent), max(recent)
+    if hi - lo > InsightGasAlphaLearner.MAX_REQUEST_SPAN or lo <= measured <= hi:
+      return factor
+
+    # Attribute acceleration only to the part of the error corroborated
+    # by both requests. Bound sensitivity by the smaller demand and the
+    # effort actually sent through the linear, unrestricted lookup.
+    current = request - measured
+    delayed = self.delayed(0) - measured
+    if current * delayed <= 0.:
+      return factor
+    error = min(current, delayed, key=abs)
+    effort = min(force, self.delayed(1), factor * force)
+    updated = min(self.MAX_FACTOR, max(self.MIN_FACTOR, factor + error * effort / self.LEARN_SPEED))
+    if force >= CarControllerParams.BOSCH_ACCEL_MAX:
+      return min(self.before_max, updated)
+    self.before_max = updated
+    return updated
+
+
+def validated_gas_factor(value):
+  if type(value) not in (int, float) or not abs(value) <= sys.float_info.max:
+    return GAS_LEARNER_DEFAULTS["HondaGasFactorParams"]
+  return min(InsightGasFactorLearner.MAX_FACTOR, max(InsightGasFactorLearner.MIN_FACTOR, float(value)))
+
+
 def load_gas_learners(params, offset):
   if offset:
     profile = params.get(INSIGHT_GAS_LEARNERS)
@@ -295,8 +361,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       gas_learners = load_gas_learners(Params(), self.insight_gas_offset)
       self.alpha_learner = InsightGasAlphaLearner(CP.longitudinalActuatorDelay)
       self.gasalpha = gas_learners["HondaGasAlphaParams"]
-      self.gasfactor = gas_learners["HondaGasFactorParams"]
-      self.gasfactor_before_gasmax = self.gasfactor
+      self.gasfactor = validated_gas_factor(gas_learners["HondaGasFactorParams"])
+      self.factor_learner = InsightGasFactorLearner(CP.longitudinalActuatorDelay)
       self.windfactor = gas_learners["HondaWindFactorParams"]
       self.pitch = 0.0
       # Bosch extra-brake controller
@@ -362,6 +428,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     # invalidates the launch ramp and the delayed observations.
     self.gas = self.bosch_last_gas = self.accel = 0.
     self.insight_last_propulsion_frame = self.alpha_learner.last_frame = -3
+    self.factor_learner.reset()
     self.brake_pid.reset()
     self.insight_braking = False
     self.last_applied_brake = 0.
@@ -422,16 +489,6 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.insight_coast_parts = (targetaccel, wind_brake_ms2 * self.windfactor, hill_brake, self.gasalpha)
 
     propulsion = not self.insight_gas_offset or self.insight_gas_offset_panda_authority
-    # Live-learn gas pedal adjustments when openpilot is controlling gas.
-    if propulsion and actuators.longControlState == LongCtrlState.pid and math.isfinite(CS.out.aEgo):
-      gas_error = accel - CS.out.aEgo
-      learn_speed = 150
-      if gas_error != 0.0 and gas_pedal_force > 0:
-        self.gasfactor = np.clip(self.gasfactor + gas_error / learn_speed * gas_pedal_force, 0.01, 3.0)
-      if gas_pedal_force >= self.params.BOSCH_ACCEL_MAX:  # allow decreases only at saturation
-        self.gasfactor = min(self.gasfactor, self.gasfactor_before_gasmax)
-      else:
-        self.gasfactor_before_gasmax = self.gasfactor
     self.gas = float(np.interp((gas_pedal_force) * self.gasfactor,
                                [0, self.params.BOSCH_GAS_LOOKUP_BP[1]], self.params.BOSCH_GAS_LOOKUP_V))
 
@@ -468,13 +525,15 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     valid = (CC.enabled and CC.longActive and actuators.longControlState == LongCtrlState.pid and not insight_braking
              and state.canValid and not state.standstill and not state.gasPressed and not state.brakePressed
              and not state.stockAeb and not state.brakeHoldActive and not state.parkingBrake
-             and math.isfinite(state.vEgo) and state.vEgo >= 3. and math.isfinite(state.aEgo)
+             and math.isfinite(state.vEgo) and state.vEgo > 0. and math.isfinite(state.aEgo)
              and len(CC.orientationNED) == 3 and math.isfinite(CC.orientationNED[1])
              and math.isfinite(accel) and math.isfinite(gas_pedal_force) and math.isfinite(set_speed)
              and (not self.insight_gas_offset or use_offset))
     limited = ramp_limited or targetaccel != accel or self.gas >= self.params.BOSCH_GAS_LOOKUP_V[-1] - .5
-    self.gasalpha = self.alpha_learner.update(self.frame, self.gasalpha, accel, state.aEgo, gas_pedal_force, valid, limited,
-                                              gas_word, state.vEgo >= set_speed)
+    self.gasfactor = self.factor_learner.update(self.frame, self.gasfactor, accel, state.aEgo, gas_pedal_force, valid,
+                                                limited or self.accel != accel, gas_word)
+    self.gasalpha = self.alpha_learner.update(self.frame, self.gasalpha, accel, state.aEgo, gas_pedal_force,
+                                              valid and state.vEgo >= 3., limited, gas_word, state.vEgo >= set_speed)
     self._learn_insight_wind(CC, state, acc_commands, use_offset, gas_pedal_force, wind_brake_ms2, set_speed_governed)
 
   def update(self, CC, CC_SP, CS, now_nanos):
@@ -492,6 +551,10 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       insight_active = self._insight_control_active(CC, CS)
       if not insight_active:
         self._insight_override(CC, CS.out)
+      elif (actuators.longControlState != LongCtrlState.pid or CS.out.standstill or
+            (self.insight_gas_offset and (not self.insight_gas_offset_panda_authority or not CS.lowspeed_source > 0.))):
+        # Even if permission returns before the next ACC send, restart the full delay.
+        self.factor_learner.reset()
     pcm_cancel_cmd = CC.cruiseControl.cancel
 
     if CC.longActive:

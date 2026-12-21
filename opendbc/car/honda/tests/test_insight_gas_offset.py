@@ -230,8 +230,8 @@ def test_real_controller_profiles_across_drives(tmp_path, monkeypatch):
     if alpha:
       cc = structs.CarControl(enabled=True, longActive=True, orientationNED=[0., 0., 0.])
       cc.actuators.longControlState = "pid"
-      # Supply sustained positive gas for wind, then a full delay of stable near-coast demand for alpha.
-      for accel in (1.,) * 36 + (-.1, -.1) + (0.,) * 32:
+      # Allow for the ramp and a full actuator delay of unrestricted gas, then stable near-coast demand.
+      for accel in (1.,) * 80 + (-.1, -.1) + (0.,) * 32:
         now = (ci.CC.frame + 1) * 10_000_000
         cs, _ = ci.update([(now, [])])
         cs.canValid = True
