@@ -453,7 +453,7 @@ bool safety_tx_hook(CANPacket_t *msg) {
                        msg_matches(msg, 0x1DFU, 1U, 8U);
   const bool agree = safety_redundancy_check((allowed == allowed_b) && (zero == zero_b));
   if (insight && !agree) {
-    return false;
+    allowed = false;
   }
   if (allowed && zero) {
     honda_insight_zero_coast(msg);

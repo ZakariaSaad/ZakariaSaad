@@ -202,30 +202,32 @@ typedef enum {
 
 static HondaCoast honda_insight_coast(const CANPacket_t *msg) {
   const int gas = to_signed(GET_BYTES_BE(msg, 0, 2), 16);
+  HondaCoast coast;
   if (!safety_setup.honda_insight_gas_offset || (gas < -128) || (gas >= 0) || msg->extended || msg->fd ||
       !safety.acc_main_on || !get_longitudinal_allowed() || safety.gas_pressed ||
       safety.brake_pressed || safety.regen_braking || safety.safety_rx_checks_invalid ||
       (safety_setup.current_safety_config.rx_checks_len == 0) ||
       ((msg->data[2] >> 5U) != 5U) || !GET_BIT(msg, 36U) || GET_BIT(msg, 35U) ||
       GET_BIT(msg, 34U) || GET_BIT(msg, 62U) || (honda_compute_checksum(msg) != honda_get_checksum(msg))) {
-    return HONDA_COAST_REJECT;
-  }
-
-  bool zero = !safety.vehicle_moving;
-  for (int i = 0; i < safety_setup.current_safety_config.rx_checks_len; i++) {
-    const RxStatus *status = &safety.rx_status[i];
-    const uint32_t age = safety_get_ts_elapsed(safety_ts, status->last_timestamp);
-    if (!status->msg_seen || !is_msg_valid(i) || status->lagging || (age > 1000000U)) {
-      return HONDA_COAST_REJECT;
+    coast = HONDA_COAST_REJECT;
+  } else {
+    coast = safety.vehicle_moving ? HONDA_COAST_SIGNED : HONDA_COAST_ZERO;
+    for (int i = 0; i < safety_setup.current_safety_config.rx_checks_len; i++) {
+      const RxStatus *status = &safety.rx_status[i];
+      const uint32_t age = safety_get_ts_elapsed(safety_ts, status->last_timestamp);
+      if (!status->msg_seen || !is_msg_valid(i) || status->lagging || (age > 1000000U)) {
+        coast = HONDA_COAST_REJECT;
+        break;
+      }
+      // After ten missed 100 Hz speed or pedal samples withhold signed gas.
+      // Keep the original hard veto for invalid, unseen or expired inputs.
+      const uint32_t addr = safety_setup.current_safety_config.rx_checks[i].msg[0].addr;
+      if (((addr == 0x158U) || (addr == 0x17CU)) && (age > 100000U)) {
+        coast = HONDA_COAST_ZERO;
+      }
     }
-    // After ten missed 100 Hz speed or pedal samples withhold signed gas.
-    // Keep the original hard veto for invalid, unseen or expired inputs.
-    const uint32_t addr = safety_setup.current_safety_config.rx_checks[i].msg[0].addr;
-    if (((addr == 0x158U) || (addr == 0x17CU)) && (age > 100000U)) {
-      zero = true;
-    }
   }
-  return zero ? HONDA_COAST_ZERO : HONDA_COAST_SIGNED;
+  return coast;
 }
 
 static void honda_insight_zero_coast(CANPacket_t *msg) {
