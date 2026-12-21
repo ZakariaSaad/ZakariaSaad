@@ -3,6 +3,8 @@ from types import SimpleNamespace
 import pytest
 
 from opendbc.car import car_helpers, gen_empty_fingerprint, structs
+from opendbc.car.honda.carcontroller import CarController
+from opendbc.car.honda.carstate import CarState
 from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.values import CAR
 from opendbc.car.structs import car
@@ -182,6 +184,7 @@ def test_encoder_follows_panda_authority_with_diagnostic_fault(tmp_path, monkeyp
   monkeypatch.setenv("PARAMS_ROOT", str(tmp_path))
   cp, sp = startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=True)
   ci = CarInterface(cp, sp)
+  assert isinstance(ci.CC, CarController) and isinstance(ci.CS, CarState)
   values = {"faultStatus": "faultTemp", "faults": ["interruptRateCan2"], **changes}
   ps = panda(cp, **values).pandaStates
   ci.CC.insight_gas_offset_panda_ready, ci.CC.insight_gas_offset_panda_authority = drive.panda_readback(cp, ps, current)
@@ -240,6 +243,7 @@ def test_actual_card_constructor_and_publication(tmp_path, monkeypatch):
     return car_helpers.get_car(*args)
   monkeypatch.setattr(card, "get_car", observe_get_car)
   first = card.Car()
+  assert isinstance(first.CI.CC, CarController)
   assert first.insight_offset_selected and first.CI.CC.insight_gas_offset
   assert not first.CI.CC.insight_gas_offset_panda_ready
   assert params.get(drive.SESSION)["effective"] is True
@@ -250,6 +254,7 @@ def test_actual_card_constructor_and_publication(tmp_path, monkeypatch):
   params.put_bool(drive.PREFERENCE, False, block=True)
   params.put("CarParamsCache", old_bytes, block=True)
   resumed = card.Car()
+  assert isinstance(resumed.CI.CC, CarController)
   assert resumed.CI.CC.insight_gas_offset and not resumed.CI.CC.insight_gas_offset_panda_ready
   assert drive.selected(cp_cache[1]) and cp_cache[1].carVin == "19XZE4F52NE000001"
   assert len(probes) == 1
@@ -259,7 +264,7 @@ def test_actual_card_constructor_and_publication(tmp_path, monkeypatch):
   monkeypatch.setattr(messaging, "drain_sock_raw", lambda *a, **k: [])
   monkeypatch.setattr(card, "can_capnp_to_list", lambda _: [])
   monkeypatch.setattr(card, "REPLAY", False)
-  resumed.sm = Telemetry(resumed.CP)
+  monkeypatch.setattr(resumed, "sm", Telemetry(resumed.CP))
 
   def receive(timeout):
     resumed.sm.logMonoTime["pandaStates"] = card.time.monotonic_ns()
