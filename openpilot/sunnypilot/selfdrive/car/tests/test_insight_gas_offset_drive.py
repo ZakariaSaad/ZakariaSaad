@@ -3,14 +3,19 @@ from types import SimpleNamespace
 import pytest
 
 from opendbc.car import car_helpers, gen_empty_fingerprint, structs
+from opendbc.car.honda.carcontroller import CarController
+from opendbc.car.honda.carstate import CarState
 from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.values import CAR
 from opendbc.car.structs import car
 
 from opendbc.car.honda.tests.test_insight_atm import eps, startup
-from openpilot.cereal import messaging
+from openpilot.cereal import log, messaging
 from openpilot.common.params import ParamKeyFlag, Params
 from openpilot.selfdrive.car import card
+from openpilot.selfdrive.car.car_events import CarEvents
+from openpilot.selfdrive.selfdrived.events import ET
+from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.sunnypilot.selfdrive.car import insight_gas_offset_drive as drive
 
 
@@ -159,30 +164,30 @@ def test_panda_discovery_requires_current_capability(monkeypatch, case, expected
 def test_lost_profile_stops_acc_until_independently_matched(mismatch):
   cp, _ = startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=True)
   good = panda(cp).pandaStates
-  assert drive.panda_readback(cp, [], False, False) == (False, False)
-  assert drive.panda_readback(cp, good, True, False) == (True, True)
-  # After a positive match, stale telemetry carries baseline brake but cannot shift gas.
-  assert drive.panda_readback(cp, good, False, True) == (True, False)
-  assert drive.panda_readback(cp, panda(cp, **mismatch).pandaStates, True, True) == (False, False)
-  assert drive.panda_readback(cp, [], False, False) == (False, False)
-  assert drive.panda_readback(cp, good, True, False) == (True, True)
+  assert drive.panda_readback(cp, [], False) == (False, False)
+  assert drive.panda_readback(cp, good, True) == (True, True)
+  assert drive.panda_readback(cp, good, False) == (False, False)
+  assert drive.panda_readback(cp, panda(cp, **mismatch).pandaStates, True) == (False, False)
+  assert drive.panda_readback(cp, [], False) == (False, False)
+  assert drive.panda_readback(cp, good, True) == (True, True)
   # A fresh explicit mismatch still revokes confirmation if messages are infrequent.
-  assert drive.panda_readback(cp, panda(cp, **mismatch).pandaStates, True, True, frequency_ok=False) == (False, False)
-  assert drive.panda_readback(cp, good, True, True, frequency_ok=False) == (True, False)
+  assert drive.panda_readback(cp, panda(cp, **mismatch).pandaStates, True, frequency_ok=False) == (False, False)
+  assert drive.panda_readback(cp, good, True, frequency_ok=False) == (True, False)
 
 
 @pytest.mark.parametrize(("changes", "current", "expected_gas"), [
   ({"faultStatus": "none"}, True, -68), ({"faults": []}, True, -68), ({}, True, -68),
   ({"controlsAllowedLongitudinal": False}, True, -30000), ({"safetyRxChecksInvalid": True}, True, -30000),
-  ({"heartbeatLost": True}, True, -30000), ({}, False, -30000), ({"safetyParam": 0x3002}, True, None),
+  ({"heartbeatLost": True}, True, -30000), ({}, False, None), ({"safetyParam": 0x3002}, True, None),
 ])
 def test_encoder_follows_panda_authority_with_diagnostic_fault(tmp_path, monkeypatch, changes, current, expected_gas):
   monkeypatch.setenv("PARAMS_ROOT", str(tmp_path))
   cp, sp = startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=True)
   ci = CarInterface(cp, sp)
+  assert isinstance(ci.CC, CarController) and isinstance(ci.CS, CarState)
   values = {"faultStatus": "faultTemp", "faults": ["interruptRateCan2"], **changes}
   ps = panda(cp, **values).pandaStates
-  ci.CC.insight_gas_offset_panda_ready, ci.CC.insight_gas_offset_panda_authority = drive.panda_readback(cp, ps, current, previously_matched=True)
+  ci.CC.insight_gas_offset_panda_ready, ci.CC.insight_gas_offset_panda_authority = drive.panda_readback(cp, ps, current)
 
   cc = structs.CarControl(enabled=True, longActive=True)
   cc.actuators.longControlState = "pid"
@@ -238,6 +243,7 @@ def test_actual_card_constructor_and_publication(tmp_path, monkeypatch):
     return car_helpers.get_car(*args)
   monkeypatch.setattr(card, "get_car", observe_get_car)
   first = card.Car()
+  assert isinstance(first.CI.CC, CarController)
   assert first.insight_offset_selected and first.CI.CC.insight_gas_offset
   assert not first.CI.CC.insight_gas_offset_panda_ready
   assert params.get(drive.SESSION)["effective"] is True
@@ -248,6 +254,135 @@ def test_actual_card_constructor_and_publication(tmp_path, monkeypatch):
   params.put_bool(drive.PREFERENCE, False, block=True)
   params.put("CarParamsCache", old_bytes, block=True)
   resumed = card.Car()
+  assert isinstance(resumed.CI.CC, CarController)
   assert resumed.CI.CC.insight_gas_offset and not resumed.CI.CC.insight_gas_offset_panda_ready
   assert drive.selected(cp_cache[1]) and cp_cache[1].carVin == "19XZE4F52NE000001"
   assert len(probes) == 1
+
+  # Readback must reach CarState before publication, including the cycle a
+  # matching board disappears and the cycle a matching board returns.
+  monkeypatch.setattr(messaging, "drain_sock_raw", lambda *a, **k: [])
+  monkeypatch.setattr(card, "can_capnp_to_list", lambda _: [])
+  monkeypatch.setattr(card, "REPLAY", False)
+  monkeypatch.setattr(resumed, "sm", Telemetry(resumed.CP))
+
+  def receive(timeout):
+    resumed.sm.logMonoTime["pandaStates"] = card.time.monotonic_ns()
+    resumed.sm["pandaStates"][0].hondaInsightGasOffsetSupported = supported
+
+  monkeypatch.setattr(resumed.sm, "update", receive)
+  for supported in (False, True, False, True):
+    state, _, _ = resumed.state_update()
+    assert resumed.CI.CC.insight_gas_offset_panda_ready == supported
+    assert state.accFaulted == (not supported)
+
+
+class Telemetry(dict):
+  def __init__(self, cp):
+    plan = messaging.new_message("longitudinalPlanSP").longitudinalPlanSP
+    super().__init__(pandaStates=panda(cp).pandaStates, carControl=structs.CarControl(), longitudinalPlanSP=plan)
+    self.valid = {"pandaStates": True}
+    self.freq_ok = {"pandaStates": True}
+    self.logMonoTime = {"pandaStates": 1_000_000_000}
+
+
+@pytest.mark.parametrize("mux_param", [0, 1])
+def test_initial_elm327_blocks_entry_without_a_spurious_cruise_fault(mux_param):
+  cp, _ = startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=True)
+  ci = SimpleNamespace(CS=SimpleNamespace(lowspeed_source=0.), CC=SimpleNamespace())
+  sm = Telemetry(cp)
+  now = sm.logMonoTime["pandaStates"]
+  elm = panda(cp, safetyModel="elm327", safetyParam=mux_param, controlsAllowedLongitudinal=False).pandaStates
+  sm["pandaStates"] = elm
+  state = structs.CarState(canValid=True, gearShifter="drive", vEgo=10.)
+  state.cruiseState.available = True
+  drive.update_readiness(cp, ci, sm, state, now)
+  assert state.carNotReady and not state.accFaulted
+  assert not ci.CC.insight_gas_offset_panda_ready and not ci.CC.insight_gas_offset_panda_authority
+  events = CarEvents(cp).update(state, state, sm["carControl"])
+  events.add(log.OnroadEvent.EventName.buttonEnable)
+  machine = StateMachine()
+  assert machine.update(events) == (False, False)
+  assert ET.NO_ENTRY in machine.current_alert_types
+
+  sm["pandaStates"] = panda(cp).pandaStates
+  state = structs.CarState()
+  drive.update_readiness(cp, ci, sm, state, now)
+  assert not state.carNotReady and not state.accFaulted
+  assert ci.CC.insight_gas_offset_panda_ready
+  sm["pandaStates"] = elm
+  for _ in range(2):
+    state = structs.CarState()
+    drive.update_readiness(cp, ci, sm, state, now)
+    assert state.accFaulted
+    assert not ci.CC.insight_gas_offset_panda_ready and not ci.CC.insight_gas_offset_panda_authority
+
+
+@pytest.mark.parametrize("case", ["enabled", "stale", "unsupported", "wrong_param", "wrong_experience", "existing_fault"])
+def test_initial_elm327_does_not_hide_faults(case):
+  cp, _ = startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=True)
+  ci = SimpleNamespace(CS=SimpleNamespace(lowspeed_source=0.), CC=SimpleNamespace())
+  sm = Telemetry(cp)
+  now = sm.logMonoTime["pandaStates"] + (drive.PANDA_MAX_AGE_NS + 1 if case == "stale" else 0)
+  sm["carControl"].enabled = case == "enabled"
+  sm["pandaStates"] = panda(cp, safetyModel="elm327", safetyParam=2 if case == "wrong_param" else 1,
+                            controlsAllowedLongitudinal=False, hondaInsightGasOffsetSupported=case != "unsupported",
+                            alternativeExperience=2 if case == "wrong_experience" else 0).pandaStates
+  state = structs.CarState(accFaulted=case == "existing_fault")
+  drive.update_readiness(cp, ci, sm, state, now)
+  assert state.accFaulted
+  assert not ci.CC.insight_gas_offset_panda_ready and not ci.CC.insight_gas_offset_panda_authority
+
+
+@pytest.mark.parametrize("loss", ["missing", "mismatch", "capability", "invalid", "stale", "future", "motion", "config"])
+def test_readiness_blocks_entry_and_disengages(loss):
+  cp, _ = startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=True)
+  ci = SimpleNamespace(CS=SimpleNamespace(lowspeed_source=0.), CC=SimpleNamespace())
+  sm = Telemetry(cp)
+  machine = StateMachine()
+  now = 1_000_000_000
+
+  def events(enable=False, **kwargs):
+    state = structs.CarState(canValid=True, gearShifter="drive", vEgo=10., **kwargs)
+    state.cruiseState.available = True
+    drive.update_readiness(cp, ci, sm, state, now)
+    result = CarEvents(cp).update(state, state, structs.CarControl())
+    if enable:
+      result.add(log.OnroadEvent.EventName.buttonEnable)
+    return result
+
+  sm.valid["pandaStates"] = False
+  assert machine.update(events(enable=True)) == (False, False)
+  assert ET.NO_ENTRY in machine.current_alert_types
+  sm.valid["pandaStates"] = True
+  ps = sm["pandaStates"][0]
+  ps.controlsAllowedLongitudinal = False
+  assert machine.update(events(enable=True)) == (True, True)
+  assert ci.CC.insight_gas_offset_panda_ready and not ci.CC.insight_gas_offset_panda_authority
+  assert log.OnroadEvent.EventName.accFaulted not in events(gasPressed=True).names
+  assert log.OnroadEvent.EventName.accFaulted in events(accFaulted=True).names
+  ps.controlsAllowedLongitudinal = True
+  assert machine.update(events()) == (True, True)
+  assert ci.CC.insight_gas_offset_panda_authority
+
+  if loss == "missing":
+    sm["pandaStates"] = []
+  elif loss == "mismatch":
+    ps.safetyParam = 2
+  elif loss == "capability":
+    ps.hondaInsightGasOffsetSupported = False
+  elif loss == "invalid":
+    sm.valid["pandaStates"] = False
+  elif loss == "stale":
+    now += drive.PANDA_MAX_AGE_NS + 1
+  elif loss == "future":
+    sm.logMonoTime["pandaStates"] += 1
+  elif loss == "motion":
+    del ci.CS.lowspeed_source
+  elif loss == "config":
+    cp.safetyConfigs = []
+
+  lost = events()
+  assert not ci.CC.insight_gas_offset_panda_ready and not ci.CC.insight_gas_offset_panda_authority
+  assert log.OnroadEvent.EventName.accFaulted in lost.names
+  assert machine.update(lost) == (False, False) and ET.IMMEDIATE_DISABLE in machine.current_alert_types

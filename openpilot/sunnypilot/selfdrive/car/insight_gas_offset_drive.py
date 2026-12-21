@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from opendbc.car.honda.values import insight_gas_offset_enabled as selected
+from opendbc.car.structs import car
 from openpilot.cereal import log, messaging
 
 PREFERENCE = "HondaInsightGasOffset"
@@ -105,13 +106,35 @@ def panda_ready(CP, states):
           states[0].safetyParam == CP.safetyConfigs[0].safetyParam and states[0].alternativeExperience == CP.alternativeExperience)
 
 
-def panda_readback(CP, states, current, previously_matched, frequency_ok=True):
-  # If telemetry briefly drops after configuration, the common baseline still carries brakes.
-  # A positive mismatch (including a replacement Panda) invalidates the previous confirmation.
-  if not current:
-    return previously_matched, False
-  if not panda_ready(CP, states):
+def panda_readback(CP, states, current, frequency_ok=True):
+  # A previous receipt cannot vouch for the board that is connected now.
+  if not current or not selected(CP) or not panda_ready(CP, states):
     return False, False
   ps = states[0]
   authority = ps.controlsAllowedLongitudinal and not ps.safetyRxChecksInvalid and not ps.heartbeatLost
   return True, authority and frequency_ok
+
+
+def update_readiness(CP, CI, sm, state, now_ns):
+  # Use one receipt for both the published state and this cycle's CAN commands.
+  stamp = sm.logMonoTime["pandaStates"]
+  current = sm.valid["pandaStates"] and 0 < stamp <= now_ns <= stamp + PANDA_MAX_AGE_NS
+  current = current and hasattr(CI.CS, "lowspeed_source")
+  states = sm["pandaStates"]
+  ready, authority = panda_readback(CP, states, current, sm.freq_ok["pandaStates"])
+  CI.CC.insight_gas_offset_panda_ready = ready
+  CI.CC.insight_gas_offset_panda_authority = authority
+  if ready:
+    # This latch only distinguishes startup from a subsequent loss. It
+    # never grants permission to send a command.
+    CI.CC.insight_gas_offset_confirmed = True
+  elif (current and not getattr(CI.CC, "insight_gas_offset_confirmed", False) and selected(CP)
+        and _signed_cuatro(states) and states[0].safetyModel == car.CarParams.SafetyModel.elm327
+        and states[0].safetyParam in (0, 1) and states[0].alternativeExperience in (0, CP.alternativeExperience)
+        and not sm["carControl"].enabled and not sm["carControl"].longActive):
+    # pandad stays in ELM327 until card finishes CI.init and sets ControlsReady.
+    # Block entry during that handshake without telling the driver to restart.
+    state.carNotReady = True
+  else:
+    # Losing the profile suppresses both ACC messages. Disengage immediately.
+    state.accFaulted = True

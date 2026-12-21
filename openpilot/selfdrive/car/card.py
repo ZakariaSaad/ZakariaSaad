@@ -80,6 +80,7 @@ class Car:
     self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'radarTracks'] + ['carParamsSP', 'carStateSP'])
 
     self.can_rcv_cum_timeout_counter = 0
+    self.can_log_mono_time = 0
 
     self.CC_prev = car.CarControl.new_message()
     self.CS_prev = car.CarState.new_message()
@@ -230,6 +231,10 @@ class Car:
     if can_rcv_valid and REPLAY:
       self.can_log_mono_time = messaging.log_from_bytes(can_strs[0]).logMonoTime
 
+    if self.insight_offset_selected:
+      now_nanos = self.can_log_mono_time if REPLAY else time.monotonic_ns()
+      insight_offset.update_readiness(self.CP, self.CI, self.sm, CS, now_nanos)
+
     self.v_cruise_helper.update_speed_limit_assist(self.is_metric, self.sm['longitudinalPlanSP'])
     self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric)
     if self.sm['carControl'].enabled and not self.CC_prev.enabled:
@@ -298,11 +303,6 @@ class Car:
     if self.sm.all_alive(['carControl']):
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
-      if self.insight_offset_selected:
-        controller = self.CI.CC
-        current = self.sm.valid['pandaStates'] and 0 <= now_nanos - self.sm.logMonoTime['pandaStates'] <= insight_offset.PANDA_MAX_AGE_NS
-        controller.insight_gas_offset_panda_ready, controller.insight_gas_offset_panda_authority = insight_offset.panda_readback(
-          self.CP, self.sm['pandaStates'], current, controller.insight_gas_offset_panda_ready, self.sm.freq_ok['pandaStates'])
       self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 

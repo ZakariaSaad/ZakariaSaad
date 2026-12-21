@@ -2,7 +2,7 @@
 
 #include "common/tests/native_test.h"
 #include "openpilot/cereal/messaging/messaging.h"
-#include "selfdrive/pandad/panda.h"
+#include "selfdrive/pandad/pandad.h"
 #include "opendbc/safety/modes/honda_insight_gas_offset.h"
 
 struct PandaTest : public Panda {
@@ -123,6 +123,9 @@ void test_firmware_capability() {
   CHECK(Panda::match_firmware(Board::TRES, file, image, signature) == Match::baseline);
   CHECK(Panda::match_firmware(Board::CUATRO, "panda.bin.signed", image, signature) == Match::baseline);
   CHECK(Panda::match_firmware(Board::CUATRO, file, "older image" + signature, signature) == Match::baseline);
+  constexpr char old_marker[] = "honda-insight-acc-offset/v1:01df-128";
+  const std::string v1(old_marker, sizeof(old_marker));
+  CHECK(Panda::match_firmware(Board::CUATRO, file, v1 + signature, signature) == Match::baseline);
   CHECK(Panda::match_firmware(Board::CUATRO, file, marker.substr(0, marker.size() - 1) + "0" + signature, signature) == Match::baseline);
   CHECK(Panda::match_firmware(Board::CUATRO, file, image, std::string(128, 'y')) == Match::mismatch);
   CHECK(Panda::match_firmware(Board::CUATRO, file, signature, signature) == Match::mismatch);
@@ -131,6 +134,40 @@ void test_firmware_capability() {
   CHECK(Panda::match_firmware(Board::CUATRO, file, "older image" + sig_with_marker, sig_with_marker) == Match::baseline);
 }
 
+void test_insight_reset_detection() {
+  using Mode = cereal::CarParams::SafetyModel;
+  health_t health{};
+  PandaResetDetector detector;
+  auto sample = [&](uint32_t uptime, Mode mode, bool enrolled = true) {
+    health.uptime_pkt = uptime;
+    health.safety_mode_pkt = static_cast<uint8_t>(mode);
+    return detector.observe(health, enrolled);
+  };
+  CHECK(!sample(0, Mode::SILENT, false));
+  CHECK(!sample(0, Mode::HONDA_BOSCH));
+  CHECK(!sample(0, Mode::HONDA_BOSCH));
+  CHECK(sample(0, Mode::SILENT));
+  CHECK(!sample(0, Mode::SILENT));
+  CHECK(!sample(0, Mode::NO_OUTPUT));
+  CHECK(sample(1, Mode::SILENT));
+  CHECK(!sample(1, Mode::SILENT));
+  CHECK(!sample(1, Mode::HONDA_BOSCH));
+  health.flags_pkt = HEALTH_FLAG_HEARTBEAT_LOST;
+  CHECK(!sample(1, Mode::SILENT));
+  health.flags_pkt = 0;
+  CHECK(!sample(1, Mode::SILENT));
+  CHECK(!sample(1, Mode::HONDA_BOSCH));
+  health.faults_pkt = 1;
+  CHECK(!sample(1, Mode::SILENT));
+  health.faults_pkt = 0;
+  CHECK(!sample(2, Mode::HONDA_BOSCH));
+  CHECK(!sample(2, Mode::SILENT));
+  CHECK(sample(0, Mode::SILENT));
+  CHECK(!sample(1, Mode::HONDA_BOSCH, false));
+  CHECK(!sample(1, Mode::SILENT, false));
+  CHECK(sample(0, Mode::SILENT, false));
+}
+
 int main() {
-  return run_native_test([] { test_can_protocol(); test_firmware_capability(); });
+  return run_native_test([] { test_can_protocol(); test_firmware_capability(); test_insight_reset_detection(); });
 }
