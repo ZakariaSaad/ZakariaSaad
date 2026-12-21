@@ -32,7 +32,7 @@ def publisher(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("fault,build,expected", [
-  ("unknown_build", 0x16, "EPS firmware build 0x16 is newer than this openpilot: update openpilot"),
+  ("unknown_build", 0x17, "EPS firmware build 0x17 is newer than this openpilot: update openpilot"),
   ("unsupported_build", 0x14, "EPS firmware build 0x14 is not supported: flash build 0x15 or newer"),
   ("inactive_mode", 0x15, "EPS is not in angle mode yet: re-engage"),
   ("angle_fault (TARGET_HELD)", 0x15, "EPS angle fault: target_held"),
