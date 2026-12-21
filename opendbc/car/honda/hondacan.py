@@ -93,6 +93,10 @@ def create_acc_commands(packer, CAN, enabled, active, accel, gas, stopping_count
   standstill = 1 if active and stopping_counter > 0 else 0
   standstill_release = 1 if active and stopping_counter == 0 else 0
 
+  # A positive learned bias or grade must not supply gas while requesting a stop.
+  if gas_force is not None and CP.carFingerprint == CAR.HONDA_INSIGHT and standstill:
+    gas_command = -30000
+
   # common ACC_CONTROL values
   acc_control_values = {
     'ACCEL_COMMAND': accel_command,
@@ -107,8 +111,12 @@ def create_acc_commands(packer, CAN, enabled, active, accel, gas, stopping_count
   else:
     # Both names address the same signed word; only the experimental TX signal has a +128 physical offset.
     # Use the original signal for inactive gas, including brake handoffs and the exact -30000 sentinel.
-    shift_gas = (insight_gas_offset and gas_force is not None and enabled and standstill_release and gas_force > 0 and 0 <= gas_command <= 2200
+    shift_gas = (gas_force is not None and enabled and standstill_release and gas_force > 0 and 0 <= gas_command <= 2200
                  and CAN.pt == 1 and insight_gas_offset_enabled(CP))
+    if shift_gas and not insight_gas_offset:
+      # The map still includes the 128-count offset during transitions.
+      # Clamp only the negative part, leaving zero as the minimum wire word.
+      gas_command = max(gas_command, 128)
     gas_signal = "INSIGHT_GAS_COMMAND_OFFSET" if shift_gas else "GAS_COMMAND"
     acc_control_values.update({
       # setting CONTROL_ON causes car to set POWERTRAIN_DATA->ACC_STATUS = 1

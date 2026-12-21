@@ -86,7 +86,10 @@ def test_acc_control_stop_reassertion(tmp_path, monkeypatch, offset, speed, laun
       gas = int.from_bytes(messages[0][1][:2], "big", signed=True)
       assert gas == packed["GAS_COMMAND"]
       if expected > 0.:
-        assert gas + (128 if offset and velocity and state == "pid" else 0) > 0
+        if offset:
+          assert gas == max(-128 if velocity and state == "pid" else 0, int(ci.CC.gas + .5) - 128)
+        else:
+          assert gas > 0
       else:
         assert gas == -30000
 
@@ -115,3 +118,98 @@ def test_acc_control_stop_reassertion(tmp_path, monkeypatch, offset, speed, laun
     cc.enabled = pedal is not None
     for _ in range(2):
       tick("off", 0.319, 0., False, False, speed, pedal)
+
+
+@pytest.fixture
+def handoff(tmp_path, monkeypatch):
+  monkeypatch.setenv("PARAMS_ROOT", str(tmp_path))
+  ci = CarInterface(*startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=True))
+  ci.update([])
+  ci.CC.insight_gas_offset_panda_ready = ci.CC.insight_gas_offset_panda_authority = True
+  ci.CS.lowspeed_source = 5.
+  cs = ci.CS.out
+  cs.canValid, cs.standstill, cs.vEgo = True, False, 1.5
+  cs.cruiseState.speed = 25.
+  cc = structs.CarControl(enabled=True, longActive=True, orientationNED=[0., 0., 0.])
+  cc.actuators.longControlState = "pid"
+  cc.actuators.accel = 2.
+
+  def step():
+    _, messages = ci.apply(cc.as_reader(), structs.CarControlSP(), ci.CC.frame * 10_000_000)
+    return next((int.from_bytes(data[:2], "big", signed=True) for addr, data, bus in messages if addr == 0x1df and bus == 1), None)
+
+  yield ci.CC, cc, cs, step
+  ci.CC.finish_gas_learning()
+
+
+@pytest.mark.parametrize('odd_release', [False, True])
+def test_driver_launch_handoff(handoff, odd_release):
+  controller, cc, cs, step = handoff
+  cc.longActive, cs.gasPressed, cs.aEgo = False, True, 1.5
+  for i in range(50):
+    assert step() == -30000 and controller.accel == 0.
+    if i == 49 and odd_release:
+      cs.gasPressed = False
+    assert step() is None
+    assert controller.brake_pid.i == 0. and controller.bosch_last_gas == 0.
+  cs.gasPressed, cc.longActive = False, True
+  for i in range(80):
+    word = step()
+    if i < 3:
+      assert word == [-68, -8, 52][i]
+    assert controller.accel == pytest.approx(min(2., .52 + .02 * i))
+    assert not controller.insight_braking
+    assert step() is None
+
+
+@pytest.mark.parametrize('interrupt', ['brake', 'disengage', 'invalid', 'authority', 'stop', 'negative_request'])
+def test_driver_launch_cannot_leave_brake_demand(handoff, interrupt):
+  controller, cc, cs, step = handoff
+  cc.longActive, cs.gasPressed, cs.aEgo = False, True, 1.5
+  for _ in range(60):
+    step()
+  cs.gasPressed, cc.longActive = False, True
+  cs.aEgo = 0.
+  assert controller.override_reduction > 0.
+  cs.brakePressed = interrupt == 'brake'
+  cc.enabled = interrupt != 'disengage'
+  cs.canValid = interrupt != 'invalid'
+  controller.insight_gas_offset_panda_authority = interrupt != 'authority'
+  if interrupt in ('stop', 'negative_request'):
+    cc.actuators.accel = -.5
+    if interrupt == 'stop':
+      cc.actuators.longControlState = 'stopping'
+  assert step() == -30000
+  assert controller.override_reduction == 0.
+  if interrupt == 'negative_request':
+    assert controller.accel == pytest.approx(-.51) and controller.insight_braking
+  elif interrupt == 'stop':
+    assert controller.accel == pytest.approx(-.002)
+  else:
+    assert controller.accel == 0. and controller.brake_pid.i == 0.
+
+
+@pytest.mark.parametrize("pedal", ["gasPressed", "brakePressed"])
+def test_override_between_sends_restarts_ramp(handoff, pedal):
+  controller, cc, cs, step = handoff
+  cs.vEgo = 12.
+  for _ in range(50):
+    step()
+  assert step() > 600
+  setattr(cs, pedal, True)
+  assert step() is None and controller.bosch_last_gas == 0.
+  setattr(cs, pedal, False)
+  assert step() == -68
+
+
+def test_stopping_with_positive_bias(handoff):
+  controller, cc, cs, step = handoff
+  controller.gasalpha = .35
+  cs.standstill, cs.vEgo = True, 0.
+  cc.actuators.longControlState = 'stopping'
+  cc.actuators.accel = -1.
+  for _ in range(250):
+    assert step() == -30000
+    assert controller.bosch_last_gas == 0.
+    step()
+  assert controller.insight_braking

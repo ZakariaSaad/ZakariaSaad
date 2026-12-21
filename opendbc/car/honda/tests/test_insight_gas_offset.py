@@ -126,9 +126,9 @@ def test_controller_uses_matched_panda_and_motion(tmp_path, monkeypatch):
   assert not base.CC.insight_gas_offset and experimental.CC.insight_gas_offset
   assert not experimental.CC.insight_gas_offset_panda_ready
 
-  # Both actual controllers receive the same state and control for every update. The
-  # learned profile starts at the same values; only the experimental TX encoding can differ.
-  def tick(*, ready, expected, authority=True, state="pid", active=True, valid=True, moving=True, stopped=False, gas=False, brake=False, aeb=False,
+  # Both controllers receive the same state. Their ramps may differ
+  # after a signed-profile authority interruption.
+  def tick(*, ready, authority=True, state="pid", active=True, valid=True, moving=True, stopped=False, gas=False, brake=False, aeb=False,
            accel=.8, lead=True, hold=False, parked=False):
     output = []
     experimental.CC.insight_gas_offset_panda_ready = ready
@@ -161,27 +161,35 @@ def test_controller_uses_matched_panda_and_motion(tmp_path, monkeypatch):
       assert b is None
     else:
       assert checksum_ok(b)
-      assert raw_gas(b) == raw_gas(a) + expected
-      assert b[2:7] == a[2:7]
+      if not authority or not active or not valid or gas or brake or aeb or hold or parked:
+        assert raw_gas(b) == -30000 and experimental.CC.bosch_last_gas == 0
+        if not authority and accel < 0.:
+          assert b[2:7] == a[2:7] and b[4] & 4  # Conventional braking retained.
+        else:
+          assert b[3:5] == bytes(2)
+      else:
+        floor = -128 if moving and not stopped and state == "pid" else 0
+        assert raw_gas(b) == (max(floor, int(experimental.CC.gas + .5) - 128) if accel > 0 else -30000)
+        assert b[2:7] == a[2:7]
     return a, b
 
-  tick(ready=False, expected=0)
-  tick(ready=True, expected=0, state="starting", stopped=True)
-  tick(ready=True, expected=0, state="starting")
-  tick(ready=True, expected=-128)
-  tick(ready=True, expected=0, authority=False)
-  tick(ready=True, expected=0, authority=False, accel=-1.)
-  tick(ready=True, expected=-128, lead=False)
+  tick(ready=False)
+  tick(ready=True, state="starting", stopped=True)
+  tick(ready=True, state="starting")
+  tick(ready=True)
+  tick(ready=True, authority=False)
+  tick(ready=True, authority=False, accel=-1.)
+  tick(ready=True, lead=False)
   for field in ("gas", "brake", "aeb", "hold", "parked"):
-    tick(ready=True, expected=0, **{field: True})
-  tick(ready=True, expected=0, valid=False)
-  tick(ready=True, expected=0, moving=False)
-  tick(ready=True, expected=0, stopped=True)
-  tick(ready=True, expected=0, state="stopping")
-  tick(ready=True, expected=0, state="pid", accel=-1.)
-  tick(ready=True, expected=0, state="off", active=False)
-  tick(ready=False, expected=0)
-  tick(ready=True, expected=-128)
+    tick(ready=True, **{field: True})
+  tick(ready=True, valid=False)
+  tick(ready=True, moving=False)
+  tick(ready=True, stopped=True)
+  tick(ready=True, state="stopping")
+  tick(ready=True, state="pid", accel=-1.)
+  tick(ready=True, state="off", active=False)
+  tick(ready=False)
+  assert raw_gas(tick(ready=True)[1]) == -68
 
 
 def test_real_controller_profiles_across_drives(tmp_path, monkeypatch):

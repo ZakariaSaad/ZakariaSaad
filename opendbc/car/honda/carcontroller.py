@@ -290,6 +290,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       self.insight_coast_log = InsightCoastLog()  # logged only
       self.insight_coast_parts = (0.0, 0.0, 0.0, 0.0)
       self.bosch_last_gas = 0
+      self.override_reduction = 0.
       self.last_applied_brake = 0.0
       gas_learners = load_gas_learners(Params(), self.insight_gas_offset)
       self.alpha_learner = InsightGasAlphaLearner(CP.longitudinalActuatorDelay)
@@ -344,7 +345,44 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     step = 1. + drag / INSIGHT_WIND_LEARN_SPEED
     self.windfactor = np.clip(self.windfactor * (step if error > 0. else 1. / step), *INSIGHT_WIND_BOUNDS)
 
-  def _insight_acc(self, CC, CS, accel, can_sends):
+  def _insight_control_active(self, CC, CS):
+    state = CS.out
+    if self.insight_gas_offset:
+      if not self.insight_gas_offset_panda_ready or not hasattr(CS, "lowspeed_source"):
+        return False
+      # The 10 Hz permission report may trail engagement. Leave ordinary
+      # braking to the existing Panda checks, but never send gas on that gap.
+      if not self.insight_gas_offset_panda_authority and CC.actuators.accel > 0.:
+        return False
+    return (CC.enabled and CC.longActive and state.canValid and not state.gasPressed and not state.brakePressed
+            and not state.stockAeb and not state.brakeHoldActive and not state.parkingBrake)
+
+  def _insight_override(self, CC, state):
+    # Run at 100 Hz. A driver intervention between two ACC sends still
+    # invalidates the launch ramp and the delayed observations.
+    self.gas = self.bosch_last_gas = self.accel = 0.
+    self.insight_last_propulsion_frame = self.alpha_learner.last_frame = -3
+    self.brake_pid.reset()
+    self.insight_braking = False
+    self.last_applied_brake = 0.
+    self.stopping_counter = 0
+
+    # Keep the soft handoff of a driver-assisted launch without integrating
+    # a brake demand while the driver owns the pedal. This transient can
+    # only reduce positive propulsion, never request braking or persist.
+    healthy = (CC.enabled and state.canValid and not state.brakePressed and not state.stockAeb and
+               not state.brakeHoldActive and not state.parkingBrake and not state.standstill and
+               1e-3 <= state.vEgo < 3. and math.isfinite(state.aEgo) and
+               (not self.insight_gas_offset or (self.insight_gas_offset_panda_ready and
+                                               (state.gasPressed or self.insight_gas_offset_panda_authority))))
+    # The pedal can clear on the intervening 100 Hz tick just before
+    # longActive resumes. Only carry the reduction to the next ACC send.
+    if not healthy or (not state.gasPressed and self.frame % 2 == 0):
+      self.override_reduction = 0.
+    elif self.frame % 2 == 0:
+      self.override_reduction = min(2., max(0., self.override_reduction + state.aEgo * (2 * DT_CTRL)))
+
+  def _insight_acc(self, CC, CS, accel, can_sends, active):
     actuators = CC.actuators
     hud_control = CC.hudControl
     hill_brake = math.sin(self.pitch) * ACCELERATION_DUE_TO_GRAVITY
@@ -352,7 +390,14 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     set_speed_governed = nidec_set_speed_governed(CS.out.vEgo, set_speed)
     wind_brake_ms2 = np.interp(CS.out.vEgo, [0.0, 13.4, 22.4, 31.3, 40.2], [0.000, 0.049, 0.136, 0.267, 0.441]) # in m/s2 units
 
-    if (accel < 1e-3) and (CS.out.vEgo < 3.0) and not (-1e-3 < CS.out.vEgo < 1e-3):
+    if not active:
+      self.insight_coast_log.update(self.frame, False, False, 0., CS.out.vEgo, set_speed, self.insight_coast_parts)
+      if not self.insight_gas_offset or (self.insight_gas_offset_panda_ready and hasattr(CS, "lowspeed_source")):
+        can_sends.extend(hondacan.create_acc_commands(self.packer, self.CAN, CC.enabled, False, 0., 0., 0, self.CP,
+                                                      0., braking=False))
+      return
+
+    if (accel < 1e-3) and math.isfinite(CS.out.aEgo) and (CS.out.vEgo < 3.0) and not (-1e-3 < CS.out.vEgo < 1e-3):
       brake_addon = self.brake_pid.update(error=accel - CS.out.aEgo, speed=CS.out.vEgo)
       targetaccel = min(accel, accel + brake_addon)
     else:
@@ -364,13 +409,21 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     if actuators.longControlState == LongCtrlState.stopping:  # simulate the old stoppingDecelRate of 0.1 m/s^2/s @ 50hz
       # Ramp from zero on a renewed stop, never from the previous positive launch demand.
       targetaccel = max(targetaccel, min(self.last_applied_brake, 0.0) - 0.002)
+    if targetaccel <= 0. or actuators.longControlState == LongCtrlState.stopping:
+      self.override_reduction = 0.
+    if self.override_reduction > 0.:
+      self.override_reduction = max(0., self.override_reduction - 2 * DT_CTRL)
+      # Never cross into negative pedal force on a downhill.
+      available = targetaccel + wind_brake_ms2 * self.windfactor + hill_brake + self.gasalpha
+      targetaccel -= max(0., min(self.override_reduction, targetaccel, available))
     self.last_applied_brake = targetaccel
     self.accel = float(np.clip(targetaccel, self.params.BOSCH_ACCEL_MIN, self.params.BOSCH_ACCEL_MAX))
     gas_pedal_force = targetaccel + wind_brake_ms2 * self.windfactor + hill_brake + self.gasalpha
     self.insight_coast_parts = (targetaccel, wind_brake_ms2 * self.windfactor, hill_brake, self.gasalpha)
 
-    # live-learn gas pedal adjustments when openpilot is controlling gas
-    if actuators.longControlState == LongCtrlState.pid and not CS.out.gasPressed and math.isfinite(CS.out.aEgo):
+    propulsion = not self.insight_gas_offset or self.insight_gas_offset_panda_authority
+    # Live-learn gas pedal adjustments when openpilot is controlling gas.
+    if propulsion and actuators.longControlState == LongCtrlState.pid and math.isfinite(CS.out.aEgo):
       gas_error = accel - CS.out.aEgo
       learn_speed = 150
       if gas_error != 0.0 and gas_pedal_force > 0:
@@ -386,43 +439,43 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     max_gas = max(60, self.bosch_last_gas + 60)
     ramp_limited = self.gas > max_gas
     self.gas = min(self.gas, max_gas)
-    self.bosch_last_gas = self.gas
 
     stopping = actuators.longControlState == LongCtrlState.stopping and self.accel <= 0.0
     self.stopping_counter = self.stopping_counter + 1 if stopping else 0
 
     self.insight_braking = update_insight_braking(self.insight_braking, gas_pedal_force, bool(CC.longActive))
     insight_braking = self.insight_braking
+    if not propulsion or stopping or insight_braking or gas_pedal_force <= 0.:
+      self.gas = 0.
+    self.bosch_last_gas = self.gas
     coast_msg = self.insight_coast_log.update(self.frame, CC.longActive, insight_braking, gas_pedal_force, CS.out.vEgo,
                                               governing_set_speed(CS.out.cruiseState.speed, hud_control.setSpeed),
                                               self.insight_coast_parts)
     if coast_msg is not None:
       carlog.info(coast_msg)
-    if not self.insight_gas_offset or self.insight_gas_offset_panda_ready:
-      # lowspeed_source is the Insight's last ENGINE_DATA.XMISSION_SPEED, also checked by Panda.
-      use_offset = (self.insight_gas_offset and self.insight_gas_offset_panda_authority and actuators.longControlState == LongCtrlState.pid
-                    and CS.out.canValid and CS.lowspeed_source > 0 and not CS.out.standstill
-                    and not CS.out.gasPressed and not CS.out.brakePressed and not CS.out.stockAeb
-                    and not CS.out.brakeHoldActive and not CS.out.parkingBrake)
-      acc_commands = hondacan.create_acc_commands(self.packer, self.CAN, CC.enabled, CC.longActive, self.accel, self.gas,
-                                                  self.stopping_counter, self.CP, gas_pedal_force, insight_gas_offset=use_offset,
-                                                  braking=insight_braking)
-      can_sends.extend(acc_commands)
-      # A signed coast or inactive gas word without braking can inform alpha.
-      # Skipped packets break continuity via the frame check in the learner.
-      state = CS.out
-      gas_word = next((int.from_bytes(data[:2], "big", signed=True) for addr, data, _ in acc_commands if addr == 0x1DF), None)
-      valid = (CC.enabled and CC.longActive and actuators.longControlState == LongCtrlState.pid and not insight_braking
-               and state.canValid and not state.standstill and not state.gasPressed and not state.brakePressed
-               and not state.stockAeb and not state.brakeHoldActive and not state.parkingBrake
-               and math.isfinite(state.vEgo) and state.vEgo >= 3. and math.isfinite(state.aEgo)
-               and len(CC.orientationNED) == 3 and math.isfinite(CC.orientationNED[1])
-               and math.isfinite(accel) and math.isfinite(gas_pedal_force) and math.isfinite(set_speed)
-               and (not self.insight_gas_offset or use_offset))
-      limited = ramp_limited or targetaccel != accel or self.gas >= self.params.BOSCH_GAS_LOOKUP_V[-1] - .5
-      self.gasalpha = self.alpha_learner.update(self.frame, self.gasalpha, accel, state.aEgo, gas_pedal_force, valid, limited,
-                                                gas_word, state.vEgo >= set_speed)
-      self._learn_insight_wind(CC, state, acc_commands, use_offset, gas_pedal_force, wind_brake_ms2, set_speed_governed)
+    # lowspeed_source is the Insight's last ENGINE_DATA.XMISSION_SPEED, also checked by Panda.
+    use_offset = (self.insight_gas_offset and propulsion and actuators.longControlState == LongCtrlState.pid
+                  and CS.lowspeed_source > 0 and not CS.out.standstill)
+    acc_commands = hondacan.create_acc_commands(self.packer, self.CAN, CC.enabled, propulsion or insight_braking or stopping,
+                                                self.accel, self.gas, self.stopping_counter, self.CP,
+                                                gas_pedal_force if propulsion else 0., insight_gas_offset=use_offset,
+                                                braking=insight_braking)
+    can_sends.extend(acc_commands)
+    # A signed coast or inactive gas word without braking can inform alpha.
+    # Skipped packets break continuity via the frame check in the learner.
+    state = CS.out
+    gas_word = next((int.from_bytes(data[:2], "big", signed=True) for addr, data, _ in acc_commands if addr == 0x1DF), None)
+    valid = (CC.enabled and CC.longActive and actuators.longControlState == LongCtrlState.pid and not insight_braking
+             and state.canValid and not state.standstill and not state.gasPressed and not state.brakePressed
+             and not state.stockAeb and not state.brakeHoldActive and not state.parkingBrake
+             and math.isfinite(state.vEgo) and state.vEgo >= 3. and math.isfinite(state.aEgo)
+             and len(CC.orientationNED) == 3 and math.isfinite(CC.orientationNED[1])
+             and math.isfinite(accel) and math.isfinite(gas_pedal_force) and math.isfinite(set_speed)
+             and (not self.insight_gas_offset or use_offset))
+    limited = ramp_limited or targetaccel != accel or self.gas >= self.params.BOSCH_GAS_LOOKUP_V[-1] - .5
+    self.gasalpha = self.alpha_learner.update(self.frame, self.gasalpha, accel, state.aEgo, gas_pedal_force, valid, limited,
+                                              gas_word, state.vEgo >= set_speed)
+    self._learn_insight_wind(CC, state, acc_commands, use_offset, gas_pedal_force, wind_brake_ms2, set_speed_governed)
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update_mads(self, self.CP, CC, CC_SP)
@@ -436,8 +489,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       hud_v_cruise = hud_control.setSpeed / CS.v_cruise_factor if 0 < CS.out.vCruise < 255 else 255
       if len(CC.orientationNED) == 3 and math.isfinite(CC.orientationNED[1]):
         self.pitch = CC.orientationNED[1]
-      if not CC.longActive:
-        self.accel = 0.0
+      insight_active = self._insight_control_active(CC, CS)
+      if not insight_active:
+        self._insight_override(CC, CS.out)
     pcm_cancel_cmd = CC.cruiseControl.cancel
 
     if CC.longActive:
@@ -537,7 +591,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         ts = self.frame * DT_CTRL
 
         if self.insight:
-          self._insight_acc(CC, CS, accel, can_sends)
+          self._insight_acc(CC, CS, accel, can_sends, insight_active)
         elif self.CP.flags & HondaFlags.BOSCH:
           self.accel = float(np.clip(accel, self.params.BOSCH_ACCEL_MIN, self.params.BOSCH_ACCEL_MAX))
           self.gas = float(np.interp(accel, self.params.BOSCH_GAS_LOOKUP_BP, self.params.BOSCH_GAS_LOOKUP_V))

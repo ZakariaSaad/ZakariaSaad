@@ -113,7 +113,7 @@ def test_insight_signed_wind_uses_packed_positive_gas(tmp_path, monkeypatch):
   assert _acc_tick(ci, 1., 0.) is None
   ci.CC.insight_gas_offset_panda_ready = True
   ci.CC.insight_gas_offset_panda_authority = False
-  assert _acc_tick(ci, 1., 0.) > 0
+  assert _acc_tick(ci, 1., 0.) == -30000
   assert ci.CC.windfactor == before
   ci.CC.insight_gas_offset_panda_authority = True
   ci.CC.bosch_last_gas = 0.

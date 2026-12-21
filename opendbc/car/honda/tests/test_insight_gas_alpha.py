@@ -61,6 +61,8 @@ def test_reject_invalid_observation(tmp_path, monkeypatch, invalid):
   for _ in range(16):
     _acc_tick(ci, 0., -.3, **invalid)
   assert ci.CC.gasalpha == .2
+  # Isolate the 250 ms delay from the separate override ramp.
+  ci.CC.bosch_last_gas = 500.
   for _ in range(13):
     _acc_tick(ci, 0., -.3)
   assert ci.CC.gasalpha == .2
@@ -97,6 +99,8 @@ def test_offset_authority_and_skipped_send(tmp_path, monkeypatch):
   ci.CC.insight_gas_offset_panda_ready = False
   assert _acc_tick(ci, 0., -.3) is None
   ci.CC.insight_gas_offset_panda_ready = True
+  # Isolate the 250 ms delay from the separate override ramp.
+  ci.CC.bosch_last_gas = 500.
   for _ in range(13):
     _acc_tick(ci, 0., -.3)
   assert ci.CC.gasalpha == .2
