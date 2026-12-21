@@ -171,12 +171,12 @@ def test_lost_profile_stops_acc_until_independently_matched(mismatch):
   assert drive.panda_readback(cp, good, True, True, frequency_ok=False) == (True, False)
 
 
-@pytest.mark.parametrize(("changes", "current", "expected_offset"), [
-  ({"faultStatus": "none"}, True, -128), ({"faults": []}, True, -128), ({}, True, -128),
-  ({"controlsAllowedLongitudinal": False}, True, 0), ({"safetyRxChecksInvalid": True}, True, 0),
-  ({"heartbeatLost": True}, True, 0), ({}, False, 0), ({"safetyParam": 0x3002}, True, None),
+@pytest.mark.parametrize(("changes", "current", "expected_gas"), [
+  ({"faultStatus": "none"}, True, -68), ({"faults": []}, True, -68), ({}, True, -68),
+  ({"controlsAllowedLongitudinal": False}, True, -30000), ({"safetyRxChecksInvalid": True}, True, -30000),
+  ({"heartbeatLost": True}, True, -30000), ({}, False, -30000), ({"safetyParam": 0x3002}, True, None),
 ])
-def test_encoder_follows_panda_authority_with_diagnostic_fault(tmp_path, monkeypatch, changes, current, expected_offset):
+def test_encoder_follows_panda_authority_with_diagnostic_fault(tmp_path, monkeypatch, changes, current, expected_gas):
   monkeypatch.setenv("PARAMS_ROOT", str(tmp_path))
   cp, sp = startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=True)
   ci = CarInterface(cp, sp)
@@ -194,7 +194,7 @@ def test_encoder_follows_panda_authority_with_diagnostic_fault(tmp_path, monkeyp
   _, frames = ci.apply(cc.as_reader(), structs.CarControlSP(), now)
   gas_words = [int.from_bytes(data[:2], "big", signed=True) for address, data, bus in frames if (address, bus) == (0x1df, 1)]
   assert 0 <= ci.CC.gas < 128
-  assert gas_words == ([] if expected_offset is None else [round(ci.CC.gas) + expected_offset])
+  assert gas_words == ([] if expected_gas is None else [expected_gas])
   assert ps[0].faultStatus == values["faultStatus"]
   assert [str(fault) for fault in ps[0].faults] == values["faults"]
 
