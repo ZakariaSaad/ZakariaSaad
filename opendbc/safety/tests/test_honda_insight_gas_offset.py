@@ -1,4 +1,6 @@
 import unittest
+from functools import reduce
+from operator import xor
 
 from opendbc.can import CANPacker
 from opendbc.car.honda.hondacan import honda_checksum
@@ -48,7 +50,18 @@ class InsightPolicy:
     data[:2] = raw_gas.to_bytes(2, "big", signed=True)
     data[-1] &= 0xF0
     data[-1] |= honda_checksum(addr, None, data)
-    return bool(self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, data[:length])))
+    return self.transmit(addr, bus, data[:length])
+
+  def transmit(self, addr, bus, data):
+    pkt = libsafety_py.make_CANPacket(addr, bus, data)
+    wire = libsafety_py.ffi.buffer(pkt, 6 + len(data))
+    pkt.checksum = reduce(xor, bytes(wire))
+    accepted = self.safety.safety_tx_hook(pkt)
+    self.sent = bytes(pkt.data[0:len(data)])
+    assert reduce(xor, bytes(wire)) == 0
+    if not accepted:
+      assert self.sent == data
+    return bool(accepted)
 
 
 class TestInsightGasOffset(unittest.TestCase):
@@ -96,7 +109,8 @@ class TestInsightGasOffset(unittest.TestCase):
         p.rx("POWERTRAIN_DATA", BRAKE_PRESSED=0, PEDAL_GAS=0)
         assert p.tx(-1)
         p.rx("ENGINE_DATA", XMISSION_SPEED=0)
-        assert not p.tx(-1)
+        assert p.tx(-1)
+        assert p.sent[:2] == bytes(2)
         assert p.tx(0)
         p.rx("ENGINE_DATA", XMISSION_SPEED=18)
         assert p.tx(-1)
@@ -132,6 +146,75 @@ class TestInsightGasOffset(unittest.TestCase):
         p.engage()
         assert not p.tx(-1)
         assert p.tx(-30000)
+
+  def test_coast_race_with_motion_or_late_pedal_rx(self):
+    for profile in [0, ANGLE]:
+      with self.subTest(profile=profile):
+        p = InsightPolicy(OFFSET | LONG | profile)
+        p.engage()
+        # The offset signal shares GAS_COMMAND's signed field. Deliver RX
+        # after the host packs the command, as can happen on the live bus.
+        for _ in range(4):
+          addr, data, bus = p.packer.make_can_msg("ACC_CONTROL", 1, {
+            "INSIGHT_GAS_COMMAND_OFFSET": 88, "ACCEL_COMMAND": -.10, "STANDSTILL_RELEASE": 1, "CONTROL_ON": 5,
+          })
+          assert int.from_bytes(data[:2], "big", signed=True) == -40
+          assert p.transmit(addr, bus, data) and p.sent == data
+          p.rx("ENGINE_DATA", XMISSION_SPEED=0)
+          assert p.transmit(addr, bus, data)
+          assert p.sent[:7] == bytes(2) + data[2:7]
+          assert p.sent[7] >> 4 == data[7] >> 4
+          assert p.sent[7] & 15 == honda_checksum(addr, None, p.sent)
+          p.rx("ENGINE_DATA", XMISSION_SPEED=18)
+          assert p.transmit(addr, bus, data) and p.sent == data
+
+        p.safety.set_timer(200_000)
+        assert p.transmit(addr, bus, data) and p.sent == data
+        p.safety.set_timer(200_001)
+        p.rx("ENGINE_DATA", XMISSION_SPEED=18)
+        assert p.transmit(addr, bus, data) and p.sent[:7] == bytes(2) + data[2:7]
+        p.rx("POWERTRAIN_DATA", BRAKE_PRESSED=0, PEDAL_GAS=0)
+        assert p.transmit(addr, bus, data) and p.sent == data
+        p.safety.set_timer(300_002)
+        p.rx("POWERTRAIN_DATA", BRAKE_PRESSED=0, PEDAL_GAS=0)
+        assert p.transmit(addr, bus, data) and p.sent[:7] == bytes(2) + data[2:7]
+        p.rx("ENGINE_DATA", XMISSION_SPEED=18)
+        assert p.transmit(addr, bus, data) and p.sent == data
+
+  def test_no_repair_of_invalid_coast(self):
+    p = InsightPolicy(OFFSET | LONG | ANGLE)
+    p.engage()
+    assert p.tx(-128)
+    corrupt = p.sent[:-1] + bytes([p.sent[-1] ^ 1])
+    assert not p.transmit(0x1DF, 1, corrupt)
+    p.rx("ENGINE_DATA", XMISSION_SPEED=0)
+    assert not p.transmit(0x1DF, 1, corrupt)
+    for invalid in ({"CONTROL_ON": 0}, {"STANDSTILL": 1}, {"STANDSTILL_RELEASE": 0}, {"BRAKE_REQUEST": 1},
+                    {"BRAKE_LIGHTS": 1}, {"AEB_STATUS": 1}, {"AEB_PREPARE": 1}, {"AEB_BRAKING": 1},
+                    {"ACCEL_COMMAND": -3.51}, {"ACCEL_COMMAND": 2.01}):
+      assert not p.tx(-128, **invalid)
+    assert not p.tx(-129)
+    assert p.tx(-30000, ACCEL_COMMAND=-1., BRAKE_REQUEST=1, BRAKE_LIGHTS=1)
+    assert p.sent[:2] == (-30000).to_bytes(2, "big", signed=True)
+    assert p.sent[4] & 4 and p.sent[7] & 64
+    p.rx("POWERTRAIN_DATA", BRAKE_PRESSED=1)
+    assert not p.tx(-128)
+
+  def test_coast_disagreement_blocks_transmission(self):
+    for copy in ("safety_a", "safety_b"):
+      with self.subTest(copy=copy):
+        p = InsightPolicy(OFFSET | LONG | ANGLE)
+        p.engage()
+        # Both would approve a frame, but only one wants to clamp.
+        getattr(p.safety, copy).state.vehicle_moving = False
+        assert not p.tx(-40)
+        assert p.safety.safety_redundancy_fault
+        p.configure(OFFSET | LONG | ANGLE)
+        p.engage(speed=0)
+        getattr(p.safety, copy).state.relay_malfunction = True
+        assert not p.tx(-40)
+        assert p.safety.safety_redundancy_fault
+        p.configure(OFFSET | LONG | ANGLE)
 
   def test_non_enrolled_bosch_long(self):
     cases = (
@@ -218,7 +301,7 @@ class TestInsightGasOffset(unittest.TestCase):
     self.assertFalse(s.safety_redundancy_fault)
     s.safety_b.setup.honda_insight_gas_offset = False
     self.assertTrue(s.safety_a.setup.honda_insight_gas_offset)
-    p.tx(-128)
+    self.assertFalse(p.tx(-128))
     self.assertTrue(s.safety_redundancy_fault)
     p.configure(OFFSET | LONG | ANGLE)
     self.assertFalse(p.tx(-128))
@@ -228,6 +311,7 @@ class TestInsightGasOffset(unittest.TestCase):
     p.engage()
     p.safety.set_timer(1_100_000)
     self.assertTrue(p.tx(-1))
+    self.assertEqual(p.sent[:2], bytes(2))
     p.safety.set_timer(1_100_001)
     self.assertFalse(p.tx(-1))
     p.safety.safety_tick()
@@ -252,6 +336,6 @@ class TestInsightGasOffset(unittest.TestCase):
           s.safety_b.state.rx_status[0].lagging = True
         else:
           s.safety_b.state.regen_braking = True
-        p.tx(-1)
+        self.assertFalse(p.tx(-1))
         self.assertTrue(s.safety_redundancy_fault)
         p.configure(OFFSET | LONG | ANGLE)

@@ -223,7 +223,7 @@ static bool tx_msg_safety_check(const CANPacket_t *msg, const CanMsg msg_list[],
   return whitelisted;
 }
 
-static bool tx_hook_copy(CANPacket_t *msg) {
+static bool tx_hook_copy(const CANPacket_t *msg, bool *zero_coast) {
   bool whitelisted = tx_msg_safety_check(msg, safety_setup.current_safety_config.tx_msgs, safety_setup.current_safety_config.tx_msgs_len);
   if ((safety_setup.current_safety_mode == SAFETY_ALLOUTPUT) || (safety_setup.current_safety_mode == SAFETY_ELM327)) {
     whitelisted = true;
@@ -231,7 +231,17 @@ static bool tx_hook_copy(CANPacket_t *msg) {
 
   bool safety_allowed = false;
   if (whitelisted) {
-    safety_allowed = safety_setup.current_hooks->tx(msg);
+    if ((safety_setup.current_hooks == &honda_bosch_hooks) && safety_setup.honda_insight_gas_offset &&
+        msg_matches(msg, 0x1DFU, 1U, 8U) && (honda_insight_coast(msg) == HONDA_COAST_ZERO)) {
+      // Both safety copies must see the original packet. Check the candidate
+      // against all the usual Honda TX limits before changing the original.
+      CANPacket_t candidate = *msg;
+      honda_insight_zero_coast(&candidate);
+      *zero_coast = true;
+      safety_allowed = safety_setup.current_hooks->tx(&candidate);
+    } else {
+      safety_allowed = safety_setup.current_hooks->tx(msg);
+    }
   }
 
   return !safety.relay_malfunction && whitelisted && safety_allowed;
@@ -432,11 +442,22 @@ bool safety_rx_hook(const CANPacket_t *msg) {
 
 bool safety_tx_hook(CANPacket_t *msg) {
   safety_ts = microsecond_timer_get();
+  bool zero_b = false;
+  bool zero = false;
   current_copy = &safety_b;
-  bool allowed_b = tx_hook_copy(msg);
+  bool allowed_b = tx_hook_copy(msg, &zero_b);
   current_copy = &safety_a;
-  bool allowed = tx_hook_copy(msg);
-  (void)safety_redundancy_check(allowed == allowed_b);
+  bool allowed = tx_hook_copy(msg, &zero);
+  const bool insight = (safety_a.setup.honda_insight_gas_offset || safety_b.setup.honda_insight_gas_offset) &&
+                       ((safety_a.setup.current_hooks == &honda_bosch_hooks) || (safety_b.setup.current_hooks == &honda_bosch_hooks)) &&
+                       msg_matches(msg, 0x1DFU, 1U, 8U);
+  const bool agree = safety_redundancy_check((allowed == allowed_b) && (zero == zero_b));
+  if (insight && !agree) {
+    return false;
+  }
+  if (allowed && zero) {
+    honda_insight_zero_coast(msg);
+  }
   return allowed;
 }
 

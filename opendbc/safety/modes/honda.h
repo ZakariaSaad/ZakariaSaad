@@ -192,15 +192,50 @@ static void honda_rx_hook(const CANPacket_t *msg) {
   }
 }
 
-// Enforce freshness before the first safety tick and between periodic checks.
-static bool honda_insight_gas_rx_ready(void) {
-  bool ready = !safety.safety_rx_checks_invalid;
+// Only the enrolled Insight can send a signed coast word. A last-moment
+// ENGINE_DATA update can put the vehicle at rest after the host encoded it.
+typedef enum {
+  HONDA_COAST_REJECT,
+  HONDA_COAST_SIGNED,
+  HONDA_COAST_ZERO,
+} HondaCoast;
+
+static HondaCoast honda_insight_coast(const CANPacket_t *msg) {
+  const int gas = to_signed(GET_BYTES_BE(msg, 0, 2), 16);
+  if (!safety_setup.honda_insight_gas_offset || (gas < -128) || (gas >= 0) || msg->extended || msg->fd ||
+      !safety.acc_main_on || !get_longitudinal_allowed() || safety.gas_pressed ||
+      safety.brake_pressed || safety.regen_braking || safety.safety_rx_checks_invalid ||
+      (safety_setup.current_safety_config.rx_checks_len == 0) ||
+      ((msg->data[2] >> 5U) != 5U) || !GET_BIT(msg, 36U) || GET_BIT(msg, 35U) ||
+      GET_BIT(msg, 34U) || GET_BIT(msg, 62U) || (honda_compute_checksum(msg) != honda_get_checksum(msg))) {
+    return HONDA_COAST_REJECT;
+  }
+
+  bool zero = !safety.vehicle_moving;
   for (int i = 0; i < safety_setup.current_safety_config.rx_checks_len; i++) {
     const RxStatus *status = &safety.rx_status[i];
-    ready = ready && status->msg_seen && is_msg_valid(i) && !status->lagging &&
-            (safety_get_ts_elapsed(safety_ts, status->last_timestamp) <= 1000000U);
+    const uint32_t age = safety_get_ts_elapsed(safety_ts, status->last_timestamp);
+    if (!status->msg_seen || !is_msg_valid(i) || status->lagging || (age > 1000000U)) {
+      return HONDA_COAST_REJECT;
+    }
+    // After ten missed 100 Hz speed or pedal samples withhold signed gas.
+    // Keep the original hard veto for invalid, unseen or expired inputs.
+    const uint32_t addr = safety_setup.current_safety_config.rx_checks[i].msg[0].addr;
+    if (((addr == 0x158U) || (addr == 0x17CU)) && (age > 100000U)) {
+      zero = true;
+    }
   }
-  return ready;
+  return zero ? HONDA_COAST_ZERO : HONDA_COAST_SIGNED;
+}
+
+static void honda_insight_zero_coast(CANPacket_t *msg) {
+  // Leave acceleration, counter and all other control fields intact. Preserve
+  // the transport XOR residual rather than repairing a bad transport packet.
+  const uint8_t old_xor = msg->data[0] ^ msg->data[1] ^ msg->data[7];
+  msg->data[0] = 0U;
+  msg->data[1] = 0U;
+  msg->data[7] = (msg->data[7] & 0xF0U) | (uint8_t)honda_compute_checksum(msg);
+  msg->checksum ^= old_xor ^ msg->data[7];
 }
 
 static bool honda_tx_hook(const CANPacket_t *msg) {
@@ -268,10 +303,7 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
     const bool accel_violation = longitudinal_accel_checks(accel, HONDA_BOSCH_LONG_LIMITS);
     // The signed extension is restricted to moving, gas-side commands. Preserve
     // the standard gas range and inactive sentinel, and always check authority.
-    if (safety_setup.honda_insight_gas_offset && (gas >= -128) && (gas < 0) && safety.vehicle_moving &&
-        safety.acc_main_on && !safety.gas_pressed && !safety.brake_pressed && !safety.regen_braking &&
-        ((msg->data[2] >> 5U) == 5U) && GET_BIT(msg, 36U) && !GET_BIT(msg, 35U) &&
-        !GET_BIT(msg, 34U) && !GET_BIT(msg, 62U) && honda_insight_gas_rx_ready()) {
+    if (safety_setup.honda_insight_gas_offset && (honda_insight_coast(msg) == HONDA_COAST_SIGNED)) {
       gas += 128;
     }
     const bool gas_violation = longitudinal_gas_checks(gas, HONDA_BOSCH_LONG_LIMITS);
