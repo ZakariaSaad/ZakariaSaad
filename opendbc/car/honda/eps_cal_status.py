@@ -77,7 +77,7 @@ class EpsCalStatus:
 
   @property
   def protocol(self) -> int | None:
-    """3 (byte-2 angle marker, build 0x15); None before a known build reports."""
+    """3 (byte-2 angle marker, builds 0x15 and 0x16); None before a known build reports."""
     return protocol_of(self.build_id) if self.announced else None
 
   @property

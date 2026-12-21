@@ -89,7 +89,8 @@ def test_kinematics_preserves_legacy_decode():
     assert parser.vl["KINEMATICS"]["YAW_RATE"] == (raw - 512) * 0.25
 
 
-def test_insight_feedback_and_command():
+@pytest.mark.parametrize("build", [0x15, 0x16])
+def test_insight_feedback_and_command(build):
   cp, sp = startup([eps()])
   ci = CarInterface(cp, sp)
   packer = CANPacker(DBC[INSIGHT][Bus.pt])
@@ -122,25 +123,26 @@ def test_insight_feedback_and_command():
 
   state, _, data = update()
   assert state.steerFaultTemporary and data[:3] == bytes((0, 0, V3_STANDBY))
-  _, _, data = update(0x14, 8.0)
-  assert ci.CS.eps_cal_status.fault == "unknown_build" and data[2] == V3_STANDBY
-  state, angle, data = update(0x15, 8.0)
+  for unsupported in (0x14, 0x17):
+    _, _, data = update(unsupported, 8.0)
+    assert ci.CS.eps_cal_status.fault == "unknown_build" and data[2] == V3_STANDBY
+  state, angle, data = update(build, 8.0)
   assert state.steeringAngleDeg == 8.0
   assert angle == pytest.approx(8.0, abs=0.001)
   assert int.from_bytes(data[:2], "big", signed=True) == -80
   assert data[2] == V3_DRIVE
 
-  state, _, data = update(0x15, 8.0, driver=2400)
+  state, _, data = update(build, 8.0, driver=2400)
   assert state.steeringPressed and data[2] == V3_DRIVE
   for _ in range(3):
-    assert update(0x15)[2][2] == V3_DRIVE
-  state, _, data = update(0x15)
+    assert update(build)[2][2] == V3_DRIVE
+  state, _, data = update(build)
   assert state.steeringAngleDeg == 8.0 and data[:3] == bytes((0, 0, V3_STANDBY))
-  update(0x15)
-  assert update(0x15)[0].steerFaultTemporary
-  assert update(0x15, 8.0)[2][2] == V3_DRIVE
+  update(build)
+  assert update(build)[0].steerFaultTemporary
+  assert update(build, 8.0)[2][2] == V3_DRIVE
   cc.latActive = False
-  assert update(0x15, 8.0)[2][:3] == bytes((0, 0, V3_STANDBY))
+  assert update(build, 8.0)[2][:3] == bytes((0, 0, V3_STANDBY))
 
 
 @pytest.mark.parametrize("alpha", [False, True])
