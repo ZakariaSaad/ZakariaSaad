@@ -359,6 +359,17 @@ struct CarControl {
 
   driverMonitoringEscalation @18 :Bool; # trigger the car's stock driver monitoring escalation
 
+  # Optional low-speed context from the same control cycle as the actuators.
+  # A zero source timestamp denotes an unavailable sample.
+  insightApproach @19 :InsightApproach;
+  struct InsightApproach {
+    planMonoTime @0 :UInt64;
+    aTarget @1 :Float32;  # m/s^2 before the LongControl stop ramp
+    leadMonoTime @2 :UInt64;
+    dRel @3 :Float32;  # m
+    vLead @4 :Float32;  # m/s
+  }
+
   cruiseControl @4 :CruiseControl;
   hudControl @5 :HUDControl;
 
