@@ -14,6 +14,7 @@ from opendbc.car.carlog import carlog
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.angle_profiles import angle_profile
 from opendbc.car.honda.honda_meps_angle_mode import ENGAGE_FADE_S, AngleModeSender, angle_mode
+from opendbc.car.honda.insight_brake import MAX_INTEGRAL, STOP_STEP, InsightBrake
 from opendbc.car.honda.meps.protocol import V3_DRIVE, V3_STANDBY
 from opendbc.car.honda.modified_eps import below_min_steer_speed, current_settings
 from opendbc.car.honda.values import insight_atm_image, insight_gas_offset_enabled
@@ -365,11 +366,12 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       self.factor_learner = InsightGasFactorLearner(CP.longitudinalActuatorDelay)
       self.windfactor = gas_learners["HondaWindFactorParams"]
       self.pitch = 0.0
+      self.insight_brake = InsightBrake(CP.longitudinalActuatorDelay)
       # Bosch extra-brake controller
       self.brake_pid = PIDController(k_p=0.0,
                                      k_i=1.0,
                                      pos_limit=0.0,
-                                     neg_limit=-2.0,
+                                     neg_limit=-MAX_INTEGRAL,
                                      rate=50)
       self.brake_pid.reset()
 
@@ -430,6 +432,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.insight_last_propulsion_frame = self.alpha_learner.last_frame = -3
     self.factor_learner.reset()
     self.brake_pid.reset()
+    self.insight_brake.reset()
     self.insight_braking = False
     self.last_applied_brake = 0.
     self.stopping_counter = 0
@@ -475,7 +478,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       targetaccel = min(accel, accel + self.brake_pid.i)
     if actuators.longControlState == LongCtrlState.stopping:  # simulate the old stoppingDecelRate of 0.1 m/s^2/s @ 50hz
       # Ramp from zero on a renewed stop, never from the previous positive launch demand.
-      targetaccel = max(targetaccel, min(self.last_applied_brake, 0.0) - 0.002)
+      targetaccel = max(targetaccel, min(self.last_applied_brake, 0.0) - STOP_STEP)
     if targetaccel <= 0. or actuators.longControlState == LongCtrlState.stopping:
       self.override_reduction = 0.
     if self.override_reduction > 0.:
@@ -513,8 +516,11 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     # lowspeed_source is the Insight's last ENGINE_DATA.XMISSION_SPEED, also checked by Panda.
     use_offset = (self.insight_gas_offset and propulsion and actuators.longControlState == LongCtrlState.pid
                   and CS.lowspeed_source > 0 and not CS.out.standstill)
+    # Leave the brake latch, prior ramp and gas learners on their original inputs.
+    shape_brake = insight_braking and self.insight_brake.eligible(CS.out, actuators, CC.orientationNED, propulsion, CS.lowspeed_source)
+    brake_command = self.insight_brake.update(self.frame, CS.out, actuators, self.accel, shape_brake)
     acc_commands = hondacan.create_acc_commands(self.packer, self.CAN, CC.enabled, propulsion or insight_braking or stopping,
-                                                self.accel, self.gas, self.stopping_counter, self.CP,
+                                                brake_command, self.gas, self.stopping_counter, self.CP,
                                                 gas_pedal_force if propulsion else 0., insight_gas_offset=use_offset,
                                                 braking=insight_braking)
     can_sends.extend(acc_commands)
@@ -555,6 +561,13 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
             (self.insight_gas_offset and (not self.insight_gas_offset_panda_authority or not CS.lowspeed_source > 0.))):
         # Even if permission returns before the next ACC send, restart the full delay.
         self.factor_learner.reset()
+      # An override, fault or boundary crossing can fall between two ACC packets.
+      if self.frame % 2 and self.insight_brake.output is not None:
+        authority = not self.insight_gas_offset or self.insight_gas_offset_panda_authority
+        if not self.insight_brake.eligible(CS.out, actuators, CC.orientationNED, authority, CS.lowspeed_source):
+          self.insight_brake.reset()
+        elif actuators.longControlState != LongCtrlState.pid:
+          self.insight_brake.history.clear()
     pcm_cancel_cmd = CC.cruiseControl.cancel
 
     if CC.longActive:
@@ -711,7 +724,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       new_actuators.speed = self.speed
       new_actuators.gas = self.gas
       new_actuators.brake = self.brake
-    new_actuators.accel = self.accel
+    new_actuators.accel = self.insight_brake.output if self.insight and self.insight_brake.output is not None else self.accel
     new_actuators.torque = self.last_torque
     new_actuators.torqueOutputCan = apply_torque
 
