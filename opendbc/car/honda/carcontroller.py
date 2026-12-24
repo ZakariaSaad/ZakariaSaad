@@ -12,6 +12,7 @@ from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, DT_CTRL, rate_limit, m
 from opendbc.car.common.pid import PIDController
 from opendbc.car.carlog import carlog
 from opendbc.car.honda import hondacan
+from opendbc.car.honda.insight_response import Response
 from opendbc.car.honda.angle_profiles import angle_profile
 from opendbc.car.honda.honda_meps_angle_mode import ENGAGE_FADE_S, AngleModeSender, angle_mode
 from opendbc.car.honda.meps.protocol import V3_DRIVE, V3_STANDBY
@@ -352,6 +353,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       self.param_writer = HondaParamWriter(Params())
       self.insight_last_propulsion_frame = -3
       self.insight_propulsion_start = 0
+      self.response = Response()
       self.insight_braking = False  # Insight brake request hysteresis state
       self.insight_coast_log = InsightCoastLog()  # logged only
       self.insight_coast_parts = (0.0, 0.0, 0.0, 0.0)
@@ -473,6 +475,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       else:
         self.brake_pid.reset()
       targetaccel = min(accel, accel + self.brake_pid.i)
+    if self.response_active:
+      targetaccel = self.response.update(accel, targetaccel, CS.out.vEgo, CS.out.aEgo)
     if actuators.longControlState == LongCtrlState.stopping:  # simulate the old stoppingDecelRate of 0.1 m/s^2/s @ 50hz
       # Ramp from zero on a renewed stop, never from the previous positive launch demand.
       targetaccel = max(targetaccel, min(self.last_applied_brake, 0.0) - 0.002)
@@ -549,6 +553,16 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       if len(CC.orientationNED) == 3 and math.isfinite(CC.orientationNED[1]):
         self.pitch = CC.orientationNED[1]
       insight_active = self._insight_control_active(CC, CS)
+      state = CS.out
+      self.response_active = (
+        insight_active and self.insight_gas_offset and self.insight_gas_offset_panda_authority
+        and actuators.longControlState in (LongCtrlState.pid, LongCtrlState.stopping) and self.override_reduction == 0.
+        and not (state.standstill or state.regenBraking or state.espActive or state.espDisabled or state.accFaulted or state.canTimeout)
+        and len(CC.orientationNED) == 3 and abs(CC.orientationNED[1]) < 0.10 and math.isfinite(state.aEgo)
+        and math.isfinite(actuators.accel) and abs(state.vEgo - state.vEgoRaw) < 0.28
+        and 0. < state.vEgoRaw < 2.65 and 0. < state.vEgo < 2.65 and 0. < CS.lowspeed_source < 2.65 * 3.6)
+      if not self.response_active or actuators.accel >= 0.:
+        self.response.reset()
       if not insight_active:
         self._insight_override(CC, CS.out)
       elif (actuators.longControlState != LongCtrlState.pid or CS.out.standstill or
