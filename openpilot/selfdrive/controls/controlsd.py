@@ -12,7 +12,7 @@ from openpilot.common.realtime import config_realtime_process, DT_CTRL, Priority
 from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
-from opendbc.car.honda.values import CAR as HONDA
+from opendbc.car.honda.values import CAR as HONDA, insight_gas_offset_enabled
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib import honda_angle_timing
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
@@ -51,6 +51,7 @@ class Controls(ControlsExt):
     self.CI = interfaces[self.CP.carFingerprint](self.CP, self.CP_SP)
 
     self.insight = self.CP.carFingerprint == HONDA.HONDA_INSIGHT
+    self.insight_approach = self.insight and insight_gas_offset_enabled(self.CP)
     # GPS is optional and only informs the pitch learner.
     gps_services = ['gpsLocationExternal', 'gpsLocation'] if self.insight else []
     self.sm = messaging.SubMaster(['lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState',
@@ -178,6 +179,18 @@ class Controls(ControlsExt):
     actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))
     if launch_to_stop:
       actuators.longControlState = self.LoC.long_control_state
+
+    # Keep the unmodified planner request paired with the command that used it.
+    # LongControl can be ramping toward stationary hold while the car is still moving.
+    if self.insight_approach and CC.longActive and self.sm.valid['longitudinalPlan'] and self.sm.alive['longitudinalPlan']:
+      context = CC.init('insightApproach')
+      context.planMonoTime = int(self.sm.logMonoTime['longitudinalPlan'])
+      context.aTarget = long_plan.aTarget
+      lead = self.sm['radarState'].leadOne
+      if self.sm.valid['radarState'] and self.sm.alive['radarState'] and lead.present:
+        context.leadMonoTime = int(self.sm.logMonoTime['radarState'])
+        context.dRel = lead.dRel
+        context.vLead = lead.vLead
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage
