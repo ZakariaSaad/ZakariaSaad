@@ -10,11 +10,42 @@ from opendbc.car.honda.tests.insight_helpers import eps, startup
 def test_response_taper_and_return_to_native():
   r = Response()
   assert r.update(-.30, -.32, .33, 0.) == pytest.approx(-.92)
-  assert r.update(-.15, -.16, .33, 0.) == pytest.approx(-.46)
+  assert r.update(-.15, -.16, .33, 0.) == pytest.approx(-.57625)
   assert r.update(-.50, -.52, 2.65, 0.) == pytest.approx(-.52)
   assert r.update(.10, .10, .10, 0.) == pytest.approx(.06)
   assert r.update(.50, .50, .65, 0.) == pytest.approx(.50)
   assert r.update(.50, -.10, .10, 0.) == pytest.approx(-.10)
+
+
+@pytest.mark.parametrize("speed,scale", [(.33, .95), (.45, .95), (.64, .875), (.83, .80), (1., .80)])
+def test_gentle_braking_speed_fade(speed, scale):
+  r = Response()
+  # Compare the compensation with the full correction at the same speed.
+  loss = -.30 - r.update(-.30, -.30, speed, 0.)
+  assert r.update(-.24, -.24, speed, 0.) == pytest.approx(-.24 - scale * loss)
+
+
+@pytest.mark.parametrize("demand", [-.01, -.06, -.30, -.50])
+def test_near_coast_and_stronger_demand_unchanged(demand):
+  r = Response()
+  assert r.update(demand, demand, .33, 0.) == pytest.approx(demand - min(1., -demand / .30) * .62)
+
+
+@pytest.mark.parametrize("bias", [-.25, 0., .30])
+def test_gentle_braking_is_bounded_and_monotone(bias):
+  for speed in (.1, .33, .45, .64, .83):
+    r = Response()
+    r.bias = bias
+    full = -.30 - r.update(-.30, -.30, speed, 0.)
+    last = 0.
+    for i in range(1, 301):
+      request = -i / 1000
+      r = Response()
+      r.bias = bias
+      correction = request - r.update(request, request, speed, 0.)
+      assert last - 1e-9 <= correction <= full + 1e-9
+      assert correction - last < .01
+      last = correction
 
 
 @pytest.mark.parametrize("observed,limit", [(0., .30), (-1.5, -.25)])
@@ -32,7 +63,8 @@ def test_delayed_feedback_and_reset(observed, limit):
 
 
 @pytest.mark.parametrize("event", ["brakePressed", "gasPressed", "standstill", "offset", "authority", "speed", "source", "canValid"])
-def test_response_clears_between_acc_sends(tmp_path, monkeypatch, event):
+@pytest.mark.parametrize("demand,expected", [(-.5, -.92), (-.24, -.24 - .42 * (.8 + .15 * .23 / .38))])
+def test_response_clears_between_acc_sends(tmp_path, monkeypatch, event, demand, expected):
   monkeypatch.setenv("PARAMS_ROOT", str(tmp_path))
   cp, sp = startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=event != "offset")
   ci = CarInterface(cp, sp)
@@ -40,7 +72,7 @@ def test_response_clears_between_acc_sends(tmp_path, monkeypatch, event):
   ctrl.insight_gas_offset_panda_ready = ctrl.insight_gas_offset_panda_authority = True
   cc = structs.CarControl(enabled=True, longActive=True, orientationNED=[0., 0., 0.])
   cc.actuators.longControlState = "pid"
-  cc.actuators.accel = -.5
+  cc.actuators.accel = demand
   ci.update([(10_000_000, [])])
   state = ci.CS.out
   state.canValid, state.standstill = True, False
@@ -50,7 +82,7 @@ def test_response_clears_between_acc_sends(tmp_path, monkeypatch, event):
   for i in range(41):
     applied, frames = ci.apply(cc.as_reader(), structs.CarControlSP(), (i + 1) * 10_000_000)
     if i == 0 and event != "offset":
-      assert applied.accel == pytest.approx(-.92)
+      assert applied.accel == pytest.approx(expected)
       packet, = [buf for addr, buf, bus in frames if addr == 0x1df and bus == CanBus(cp).pt]
       assert int.from_bytes(packet[:2], "big", signed=True) == -30000
   if event == "offset":

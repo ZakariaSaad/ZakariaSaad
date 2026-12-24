@@ -28,6 +28,12 @@ class Response:
 
     # Moving brake command shortfall. Taper through light demand and back to native.
     loss = float(np.interp(speed, [.33, .60, .83, 1.23, 1.55, 2.05, 2.65], [.62, .42, .22, .19, .16, .09, .06]))
-    extra = min(1., -request / .30) * max(0., loss + self.bias)
+    taper = min(1., -request / .30)
+    # Near 1 mph, gentle braking can leave the Insight creeping. Restore part of
+    # the tapered correction, keeping the near-coast and full-demand ends intact.
+    if speed < .83 and .06 < -request < .30:
+      low_speed = min(1., (.83 - speed) / .38)
+      taper += low_speed * ((-request - .06) / .24) * (1. - taper)
+    extra = taper * max(0., loss + self.bias)
     weight = min(1., (2.65 - speed) / .60)
     return native + weight * (request - extra - native)
