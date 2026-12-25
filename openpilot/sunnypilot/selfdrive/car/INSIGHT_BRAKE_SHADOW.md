@@ -4,11 +4,11 @@ The observer predicts how much the car will slow after an already transmitted AC
 
 ## Running on-road
 
-The device manager launches a separate, optional worker for on-road Insight drives with openpilot longitudinal control. The worker checks the build and signed-offset profile in the route and requires recorded Panda authority for learning. It follows the current segment's growing `rlog.zst` read-only. It waits at temporary EOF, tolerates incomplete record boundaries and reorders up to 250 ms of sensor data. Logged event times drive the estimator. Compression, scheduling, reordering and the observation window delay reports.
+The device manager launches a separate, optional worker for on-road Insight drives with openpilot longitudinal control. The worker checks the build and signed-offset profile in the route and requires recorded Panda authority for learning. It follows the current segment's growing `rlog.zst` read-only. It waits at temporary EOF, tolerates incomplete record boundaries and reorders up to one second of sensor data (at most 2,048 rows). If data arrives too late or the queue fills, the worker skips the remainder of that segment and resumes at the next one. Logged event times drive the estimator. Compression, scheduling, reordering and the observation window delay reports.
 
-The worker has no live messaging subscriptions, actuator publisher, parameter writes or callbacks into controls. It uses the lowest nice priority and requests idle scheduling where available. It emits only diagnostics through the existing nonblocking log transport. It ignores log messages on input. Reading, decompressing and logging still consume device resources.
+On Linux the worker caps additional virtual address space at 128 MiB above its inherited mappings. The worker has no live messaging subscriptions, actuator publisher, parameter writes or callbacks into controls. It uses the lowest nice priority and requests idle scheduling where available. It emits only diagnostics through the existing nonblocking log transport. It ignores log messages on input. Reading, decompressing and logging still consume device resources.
 
-The manager tracks this optional worker's actual PID, running state and exit status. It never requires the worker for engagement or waits for it on a manager tick. A failed launch or worker exit disables observation for the remainder of that on-road interval. Normal supervision of all required processes stays intact.
+The manager tracks this optional worker's actual PID, running state and exit status. It never requires the worker for engagement or waits for it on a manager tick. Final manager cleanup waits at most 100 ms for this worker after requesting termination. A failed launch or worker exit disables observation for the remainder of that on-road interval. Normal supervision of all required processes stays intact.
 
 ## Getting the learned map from a route
 

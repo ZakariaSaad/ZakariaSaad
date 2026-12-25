@@ -187,16 +187,21 @@ def events(path, active):
         raise ValueError("partial rlog record")
 
 
+class DisorderedLog(ValueError):
+  pass
+
+
 def ordered(rows):
   # Messages from different sockets can be written out of order. Never use a future state.
   heap = []
   latest = emitted = -math.inf
   for i, row in enumerate(rows):
     if row[0] < emitted or len(heap) >= 2048:
-      raise ValueError("late or backlogged brake data")
+      raise DisorderedLog("late or backlogged brake data")
     latest = max(latest, row[0])
     heapq.heappush(heap, (row[0], i, row))
-    while heap and heap[0][0] <= latest - .25:
+    # A segment rotation can put messages from different sockets >350 ms apart.
+    while heap and heap[0][0] <= latest - 1.:
       emitted, _, current = heapq.heappop(heap)
       yield current
   for _, _, row in sorted(heap):
@@ -258,7 +263,7 @@ def restore(path, commit, route):
           return model, data["time"]
         model.start_drive()
         return model, -math.inf
-  except (OSError, AttributeError, KeyError, TypeError, ValueError):
+  except (OSError, AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
     pass
   model = Model()
   model.start_drive()
@@ -282,10 +287,29 @@ def follow(root: Path, route: str, commit: str, path: Path, send, active):
       time.sleep(.25)
       continue
     rows = readings(events(log_path, active), commit, number > 0)
-    for sample in samples(ordered(rows), shadow.snapshot):
-      if sample.t > resume:
-        shadow.observe(sample)
+    try:
+      for sample in samples(ordered(rows), shadow.snapshot):
+        if sample.t > resume:
+          shadow.observe(sample)
+    except DisorderedLog:
+      # Drop the suspect remainder. Never label a window across the gap.
+      shadow.observer.counts["disordered_segments"] += 1
+      shadow.finish()
+    finally:
+      rows.close()
     number += 1
+
+
+def limit_worker_memory():
+  # Linux only, inside the forked worker. Include inherited mappings in the
+  # baseline; leave room for zstd, Cap'n Proto and a partial 8 MiB record.
+  import resource
+
+  pages = int(Path("/proc/self/statm").read_text().split()[0])
+  limit = pages * os.sysconf("SC_PAGE_SIZE") + 128 * 1024**2
+  soft, hard = resource.getrlimit(resource.RLIMIT_AS)
+  if soft == resource.RLIM_INFINITY or soft > limit:
+    resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
 
 
 def main():
@@ -299,9 +323,12 @@ def main():
       os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
     except OSError:
       pass  # Already at the lowest nice priority.
+  limit_worker_memory()
   params = Params()
   commit = os.environ.get("GIT_COMMIT", "")
   while not (route := params.get("CurrentRoute")):
+    if params.get_bool("IsOffroad"):
+      return
     time.sleep(.25)
 
   def active():

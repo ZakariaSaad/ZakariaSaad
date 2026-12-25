@@ -83,13 +83,17 @@ class InsightShadowProcess(PythonProcess):
 
   def stop(self, retry=True, block=True, sig=None):
     self.attempted = False
-    if not block and self.proc is not None and self.proc.exitcode is None:
-      # Checkpoints are atomic. Never join a stalled child on a manager tick.
+    if self.proc is not None and self.proc.exitcode is None:
+      # Checkpoints are atomic. Never wait on a manager tick, and never
+      # fall back to ManagerProcess.stop's unbounded join during cleanup.
       try:
         self.proc.kill()
+        if block:
+          self.proc.join(timeout=0.1)
       except OSError:
         pass
-      return None
+      if self.proc.exitcode is None:
+        return None
     return super().stop(retry, block, sig)
 
   def get_process_state_msg(self):
@@ -187,7 +191,6 @@ procs = [
   PythonProcess("radard", "openpilot.selfdrive.controls.radard", only_onroad),
   PythonProcess("hardwared", "openpilot.system.hardware.hardwared", always_run),
   PythonProcess("tombstoned", "openpilot.system.tombstoned", always_run, enabled=not PC),
-  InsightShadowProcess("insight_brake_shadow", "openpilot.sunnypilot.selfdrive.car.insight_brake_logs", insight_onroad, enabled=not PC),
   PythonProcess("updated", "openpilot.system.updated.updated", only_offroad, enabled=not PC),
   PythonProcess("uploader", "openpilot.system.loggerd.uploader", uploader_ready),
   PythonProcess("statsd", "openpilot.sunnypilot.system.statsd", always_run),
@@ -232,5 +235,8 @@ if os.path.exists("../../third_party/copyparty/copyparty-sfx.py"):
   copyparty_args += ["-z"]
   copyparty_args += ["-q"]
   procs += [NativeProcess("copyparty-sfx", "openpilot/third_party/copyparty", ["./copyparty-sfx.py", *copyparty_args], and_(only_offroad, use_copyparty))]
+
+# Start the optional observer after the driving and model processes.
+procs.append(InsightShadowProcess("insight_brake_shadow", "openpilot.sunnypilot.selfdrive.car.insight_brake_logs", insight_onroad, enabled=not PC))
 
 managed_processes = {p.name: p for p in procs}
