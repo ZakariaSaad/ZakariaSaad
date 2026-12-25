@@ -1,17 +1,54 @@
-"""Offline Insight experiment. Inputs are SI units, sampled at 50 Hz."""
+"""Insight low-speed brake compensation. Inputs are SI units."""
+import math
 from collections import deque
 
 import numpy as np
 
 
+def no_lead_decel(sm, controls, now_ns):
+  # A missing radar message is not evidence of an empty road.
+  for source, name in ((sm, "modelV2"), (sm, "longitudinalPlan"), (sm, "radarState"), (controls, "carControl")):
+    stamp = source.logMonoTime[name]
+    if not (source.valid[name] and source.alive[name] and 0 < stamp <= now_ns and now_ns - stamp <= 150_000_000):
+      return False
+
+  plan, radar = sm["longitudinalPlan"], sm["radarState"]
+  # Fresh publications can still reference an old model frame.
+  if not all(0 < stamp <= now_ns and now_ns - stamp <= 150_000_000 for stamp in (plan.modelMonoTime, radar.mdMonoTime)):
+    return False
+  errors = radar.radarErrors
+  model = sm["modelV2"]
+  if len(model.leadsV3) < 2 or errors.canError or errors.radarFault or errors.wrongConfig or errors.radarUnavailableTemporary:
+    return False
+  model_accel = model.action.desiredAcceleration
+  return (not (plan.hasLead or radar.leadOne.present or radar.leadTwo.present)
+          and math.isfinite(model_accel) and model_accel < 0.
+          and math.isfinite(plan.aTarget) and plan.aTarget < 0.)
+
+
 class Response:
   def __init__(self):
     self.history = deque(maxlen=19)
-    self.bias = 0.
+    self.reset()
 
   def reset(self):
     self.history.clear()
     self.bias = 0.
+    self.creep_start_ns = 0
+    self.creep_last_ns = 0
+    self.creep_target = 0.
+    self.creep_extra = 0.
+
+  def observe_creep(self, target, now_ns):
+    # Check every 100 Hz control frame, including those between ACC sends.
+    # Never bank elapsed time across a dropout, a clock jump or a lost condition.
+    eligible = math.isfinite(target) and target < 0.
+    self.creep_target = target if eligible else 0.
+    if not eligible or not self.creep_last_ns or not 0 < now_ns - self.creep_last_ns <= 50_000_000:
+      self.creep_start_ns = now_ns if eligible else 0
+    self.creep_last_ns = now_ns if eligible else 0
+    steps = (now_ns - self.creep_start_ns) // 200_000_000 if eligible else 0
+    self.creep_extra = min(.30, steps * .05)
 
   def update(self, request, native, speed, accel):
     if request >= 0.:
@@ -25,6 +62,11 @@ class Response:
       error = accel - self.history[0]
       self.bias = max(-.25, min(.30, .99 * self.bias + .02 * .7 * error))
     self.history.append(request)
+
+    # Step the current planner target before the brake-loss map. Keep the
+    # added demand out of feedback history and preserve stronger native stops.
+    if self.creep_extra > 0.:
+      request = min(request, self.creep_target - self.creep_extra)
 
     # Moving brake command shortfall. Taper through light demand and back to native.
     loss = float(np.interp(speed, [.33, .60, .83, 1.23, 1.55, 2.05, 2.65], [.62, .42, .22, .19, .16, .09, .06]))

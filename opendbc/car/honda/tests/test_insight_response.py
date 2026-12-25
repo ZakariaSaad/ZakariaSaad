@@ -119,3 +119,47 @@ def test_stopping_still_uses_native_ramp(tmp_path, monkeypatch):
   applied, _ = ci.apply(cc.as_reader(), structs.CarControlSP(), 10_000_000)
   assert ci.CC.response_active
   assert applied.accel == pytest.approx(-.502)
+
+
+@pytest.mark.parametrize("event", ["intent", "speed", "request", "brakePressed", "gasPressed", "authority", "standstill", "canTimeout"])
+def test_creep_on_wire_and_reset_between_acc_sends(tmp_path, monkeypatch, event):
+  monkeypatch.setenv("PARAMS_ROOT", str(tmp_path))
+  cp, sp = startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=True)
+  ci = CarInterface(cp, sp)
+  ctrl = ci.CC
+  ctrl.insight_gas_offset_panda_ready = ctrl.insight_gas_offset_panda_authority = True
+  ci.update([(10_000_000, [])])
+  state = ci.CS.out
+  state.canValid, state.standstill = True, False
+  state.vEgo = state.vEgoRaw = .40
+  ci.CS.lowspeed_source = .40 * 3.6
+  cc = structs.CarControl(enabled=True, longActive=True, orientationNED=[0., 0., 0.])
+  cc.actuators.longControlState = "pid"
+  cc.actuators.accel = -.20
+  ctrl.insight_creep_target = -.20
+
+  def tick(i):
+    _, frames = ci.apply(cc.as_reader(), structs.CarControlSP(), (i + 1) * 10_000_000)
+    return [int.from_bytes(data[3:5], "big", signed=True) >> 5 for addr, data, bus in frames if addr == 0x1DF and bus == 1]
+
+  initial, = tick(0)
+  for i in range(1, 20):
+    assert tick(i) == ([] if i % 2 else [initial])
+  stepped, = tick(20)
+  assert stepped < initial
+  assert stepped == round(100 * Response().update(-.25, -.20, .40, 0.))
+  assert ctrl.response.creep_extra == .05
+
+  obj, field, value = {
+    "intent": (ctrl, "insight_creep_target", 0.),
+    "speed": (state, "vEgo", .448),
+    "request": (cc.actuators, "accel", 0.),
+    "authority": (ctrl, "insight_gas_offset_panda_authority", False),
+  }.get(event, (state, event, True))
+  previous = getattr(obj, field)
+  setattr(obj, field, value)
+  assert not tick(21)
+  assert ctrl.response.creep_extra == 0.
+  setattr(obj, field, previous)
+  tick(22)
+  assert ctrl.response.creep_extra == 0.

@@ -354,6 +354,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       self.insight_last_propulsion_frame = -3
       self.insight_propulsion_start = 0
       self.response = Response()
+      self.insight_creep_target = 0.
       self.insight_braking = False  # Insight brake request hysteresis state
       self.insight_coast_log = InsightCoastLog()  # logged only
       self.insight_coast_parts = (0.0, 0.0, 0.0, 0.0)
@@ -563,6 +564,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         and 0. < state.vEgoRaw < 2.65 and 0. < state.vEgo < 2.65 and 0. < CS.lowspeed_source < 2.65 * 3.6)
       if not self.response_active or actuators.accel >= 0.:
         self.response.reset()
+      else:
+        self.response.observe_creep(self.insight_creep_target if state.vEgo < 0.44704 else 0., now_nanos)  # 1 mph
       if not insight_active:
         self._insight_override(CC, CS.out)
       elif (actuators.longControlState != LongCtrlState.pid or CS.out.standstill or
