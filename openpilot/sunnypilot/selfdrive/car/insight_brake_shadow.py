@@ -1,4 +1,4 @@
-"""Post-drive Insight brake observations. SI units. No control or messaging dependencies."""
+"""Passive Insight brake observations. SI units. No control or messaging dependencies."""
 import math
 from bisect import bisect_right
 from collections import Counter, defaultdict, deque
@@ -99,11 +99,11 @@ class Model:
   def dump(self):
     return {"version": SCHEMA, "drive": self.drive, "cells": self.cells}
 
-  def summary(self):
+  def summary(self, keys=None):
     """Human-readable grid, including uncertainty and the faded prediction at each center."""
     result = {}
     for key, rows in self.cells.items():
-      if rows:
+      if rows and (keys is None or key in keys):
         i, j = map(int, key.split(","))
         values = [x for _, x in rows]
         result[key] = {"mph": SPEED[i] / MPH, "command": -EFFORT[j], "median_residual": median(values),
@@ -137,7 +137,7 @@ class Observer:
     self.counts: Counter[str] = Counter()
     self.history: deque[Sample] = deque(maxlen=48)
     self.pending: deque[tuple[Sample, Prediction]] = deque()
-    self.residuals: dict[str, list[float]] = defaultdict(list)
+    self.residuals: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=512))
     self.event = 0
     self.last_t = self.last_brake = self.last_prediction = -math.inf
 

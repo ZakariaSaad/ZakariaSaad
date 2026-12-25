@@ -1,12 +1,12 @@
-import ast
 import json
 import math
-from pathlib import Path
-from types import SimpleNamespace
+import struct
 
 import pytest
+import zstandard
 
-from openpilot.sunnypilot.selfdrive.car.insight_brake_logs import process, samples
+from openpilot.sunnypilot.selfdrive.car import insight_brake_logs as brake_logs
+from openpilot.sunnypilot.selfdrive.car.insight_brake_logs import Shadow, complete_prefix, follow, ordered, restore, samples, save
 from openpilot.sunnypilot.selfdrive.car.insight_brake_shadow import MAX_AGE, MEMORY, Model, Observer, Sample, cell
 
 
@@ -109,63 +109,6 @@ def test_echo_and_freshness_required():
   assert not next(samples(rows[:5] + [(0, "authority", False)] + rows[5:])).valid
 
 
-def test_worker_resume_scope_and_recovery(tmp_path):
-  path = tmp_path / "state.json"
-  route, commit = "abcdef12--0123456789", "f"*40
-  folder = tmp_path / (route + "--0")
-  folder.mkdir()
-  (folder / "rlog.zst").touch()
-  lock = folder / "rlog.lock"
-  lock.touch()
-  calls = []
-
-  def read(p, build, verified):
-    calls.append((p, build, verified))
-    return [row for i in range(90) for row in frames(i)]
-
-  def run(offroad=True, build=commit):
-    process(tmp_path, route, build, path, lambda: offroad, reader=read)
-
-  run()
-  lock.unlink()
-  run(False)
-  assert not calls and not path.exists()
-  run()
-  checkpoint = path.read_bytes()
-  state = json.loads(checkpoint)
-  assert state["counts"]["events"] == 1 and state["recent"] and state["model"]["cells"]
-  assert all(c["events"] == c["drives"] == 1 for c in state["grid"].values())
-  run()
-  assert path.read_bytes() == checkpoint and len(calls) == 1
-  run(build="b"*40)
-  assert len(calls) == 2 and json.loads(path.read_bytes())["model"]["drive"] == 1
-  path.write_text("{")
-  run()
-  assert path.read_bytes() == checkpoint
-  path.write_text(json.dumps(dict(state, segment="0")))
-  run()
-  assert path.read_bytes() == checkpoint
-
-
-def test_interrupted_read_and_missing_segments(tmp_path):
-  path = tmp_path / "state.json"
-  route, commit = "abcdef12--0123456789", "f"*40
-  for n in (0, 2):
-    folder = tmp_path / f"{route}--{n}"
-    folder.mkdir()
-    (folder / "rlog.zst").touch()
-
-  def read(*_):
-    return [row for i in range(90) for row in frames(i)]
-
-  phases = iter([True, True, False])
-  process(tmp_path, route, commit, path, lambda: next(phases), reader=read)
-  assert not path.exists()
-  process(tmp_path, route, commit, path, lambda: True, reader=read)
-  state = json.loads(path.read_bytes())
-  assert state["segment"] == 2 and state["counts"]["missing_segments"] == 1 and state["counts"]["events"] == 2
-
-
 def test_later_drive_sees_earlier_drive():
   m = Model()
   for drive in (1, 2):
@@ -181,16 +124,135 @@ def test_later_drive_sees_earlier_drive():
     m = Model.load(json.loads(json.dumps(m.dump())))
 
 
-def test_offroad_only_registration():
-  config = Path(__file__).resolve().parents[4] / "system/manager/process_config.py"
-  tree = ast.parse(config.read_text())
-  gate = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "insight_offroad")
-  env = {"Params": object, "car": SimpleNamespace(CarParams=object)}
-  exec(compile(ast.Module(body=[gate], type_ignores=[]), str(config), "exec"), env)
-  cp = SimpleNamespace(carFingerprint="HONDA_INSIGHT", openpilotLongitudinalControl=True)
-  assert env["insight_offroad"](False, None, cp)
-  assert not env["insight_offroad"](True, None, cp)
-  cp.openpilotLongitudinalControl = False
-  assert not env["insight_offroad"](False, None, cp)
-  cp.carFingerprint, cp.openpilotLongitudinalControl = "OTHER", True
-  assert not env["insight_offroad"](False, None, cp)
+def test_map_and_brake_log_records():
+  m = Model()
+  m.start_drive()
+  out = []
+  s = Shadow(m, out.append)
+  for i in range(155):
+    s.observe(point(i, br=i < 90))
+  assert [r["kind"] for r in out] == ["snapshot", "brake"]
+  assert out[0]["grid"] == {} and out[1]["windows"] == s.observer.counts["scored"]
+  assert out[1]["means"]["tracking_error"] == pytest.approx(.1)
+  assert out[1]["means"]["prediction_error"] > 0
+  assert out[1]["grid"] == m.summary()
+  s.snapshot(29.999)
+  assert len(out) == 2
+  s.snapshot(30.)
+  assert len(out) == 3 and out[-1]["grid"] == m.summary()
+  assert json.loads(json.dumps(out, allow_nan=False)) == out
+
+
+def test_log_and_storage_failures_do_not_stop_observations():
+  def unavailable(*args):
+    raise OSError
+
+  m = Model()
+  m.start_drive()
+  s = Shadow(m, unavailable, unavailable)
+  for i in range(160):
+    s.observe(point(i, br=i < 90))
+  assert s.observer.counts["log_failure"] == 2
+  assert s.observer.counts["save_failure"] == 1 and m.cells
+  out = []
+  s.send = out.append
+  s.snapshot(31.)
+  assert out[0]["grid"] == m.summary()
+
+
+def test_checkpoint_is_scoped_and_resumes(tmp_path):
+  path = tmp_path / "state.json"
+  model, _ = restore(path, "v1", "first")
+  assert model.drive == 1
+  model.update("1,2", [.4])
+  save(path, {"commit": "v1", "route": "first", "time": 8., "model": model.dump()})
+  same, cursor = restore(path, "v1", "first")
+  assert same.dump() == model.dump() and cursor == 8.
+  later, cursor = restore(path, "v1", "later")
+  assert later.drive == 2 and later.cells == model.cells and cursor == -math.inf
+  assert not restore(path, "v2", "later")[0].cells
+  path.write_text("{")
+  assert not restore(path, "v1", "first")[0].cells
+
+
+def test_framing_across_arbitrary_splits():
+  msg = struct.pack("<IIII", 1, 2, 1, 0) + bytes(24)
+  for i in range(len(msg)):
+    assert complete_prefix(msg[:i]) == 0 and complete_prefix(msg + msg[:i]) == len(msg)
+  with pytest.raises(ValueError):
+    complete_prefix(bytes.fromhex("ffffffff00000000"))
+  with pytest.raises(ValueError):
+    complete_prefix(bytes.fromhex("00000000ffffffff"))
+
+
+def test_bounded_reordering():
+  rows = [(t, "state", True) for t in (1., 1.12, .97, 1.4)]
+  assert list(ordered(rows)) == sorted(rows)
+  with pytest.raises(ValueError):
+    list(ordered(rows + [(0., "state", False)]))
+
+
+def test_growing_rlog(tmp_path, monkeypatch):
+  from openpilot.cereal import log
+  from opendbc.car.honda.values import HondaFlags, HondaSafetyFlags
+
+  commit, route = "b"*40, "12345678--1234567890"
+  folder = tmp_path / (route + "--0")
+  folder.mkdir()
+  lock = folder / "rlog.lock"
+  lock.touch()
+  log_path = folder / "rlog.zst"
+  state_path = tmp_path / "state.json"
+  cp = {"brand": "honda", "carFingerprint": "HONDA_INSIGHT", "flags": int(HondaFlags.BOSCH),
+        "openpilotLongitudinalControl": True, "pcmCruise": False,
+        "safetyConfigs": [{"safetyModel": "hondaBosch", "safetyParam": int(HondaSafetyFlags.BOSCH_LONG | HondaSafetyFlags.INSIGHT_GAS_OFFSET)}]}
+
+  def record(t, **payload):
+    return log.Event.new_message(logMonoTime=int(t*1e9), valid=True, **payload).to_bytes()
+
+  def traffic(i):
+    p = point(i)
+    t = 1. + p.t
+    wire = bytes.fromhex("8ad000f614000000" if i < 90 else "8ad000f610000000")
+    yield record(t, pandaStates=[{"hondaInsightGasOffsetSupported": True, "controlsAllowedLongitudinal": True}])
+    yield record(t, can=[{"address": 0x158, "src": 1, "dat": bytes.fromhex("0120000000000000")}])
+    yield record(t, carControl={"enabled": True, "longActive": True, "orientationNED": [0., 0., 0.],
+                                "actuators": {"accel": p.cc, "longControlState": "pid"}})
+    yield record(t, longitudinalPlan={"aTarget": p.plan})
+    yield record(t, carState={"vEgo": p.v, "vEgoRaw": p.raw, "aEgo": p.a, "canValid": True})
+    yield record(t+.001, sendcan=[{"address": 0x1df, "src": 1, "dat": wire}])
+    yield record(t+.004, can=[{"address": 0x1df, "src": 129, "dat": wire}])
+
+  first = record(0, initData={"gitCommit": commit}) + record(.1, carParams=cp)
+  first += record(.2, logMessage=json.dumps({"msg": {"event": "insightBrakeShadow"}}))
+  first += b"".join(row for i in range(45) for row in traffic(i))
+  last = b"".join(row for i in range(45, 190) for row in traffic(i))
+  encoder = zstandard.ZstdCompressor().compressobj()
+  log_path.write_bytes(encoder.compress(first) + encoder.flush(zstandard.COMPRESSOBJ_FLUSH_BLOCK))
+  reports = []
+  running = True
+
+  def append_or_end(_):
+    nonlocal running
+    if lock.exists():
+      assert len(reports) == 1 and reports[0]["kind"] == "snapshot"
+      with log_path.open("ab") as f:
+        f.write(encoder.compress(last) + encoder.flush())
+      lock.unlink()
+    else:
+      running = False
+
+  monkeypatch.setattr(brake_logs.time, "sleep", append_or_end)
+  follow(tmp_path, route, commit, state_path, reports.append, lambda: running)
+  assert [r["kind"] for r in reports] == ["snapshot", "brake"]
+  assert reports[1]["grid"] == restore(state_path, commit, route)[0].summary()
+  running = True
+  with pytest.raises(ValueError, match="build mismatch"):
+    follow(tmp_path, route, "c"*40, state_path, reports.append, lambda: running)
+
+  cp["openpilotLongitudinalControl"] = False
+  log_path.write_bytes(zstandard.ZstdCompressor().compress(record(0, initData={"gitCommit": commit}) + record(.1, carParams=cp)))
+  running = True
+  with pytest.raises(ValueError, match="profile mismatch"):
+    follow(tmp_path, route, commit, state_path, reports.append, lambda: running)
+  assert len(reports) == 2

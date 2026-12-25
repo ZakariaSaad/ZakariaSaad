@@ -68,8 +68,38 @@ def navigation(started: bool, params: Params, CP: car.CarParams) -> bool:
 def only_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
   return not started
 
-def insight_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
-  return not started and CP.carFingerprint == "HONDA_INSIGHT" and CP.openpilotLongitudinalControl
+class InsightShadowProcess(PythonProcess):
+  attempted = False
+
+  def start(self):
+    if self.attempted or (self.proc is not None and self.proc.exitcode is None):
+      return
+    self.attempted = True  # At most one launch attempt per onroad interval.
+    self.proc = None
+    try:
+      super().start()
+    except Exception:
+      self.proc = None  # Manager must continue even if this worker cannot spawn.
+
+  def stop(self, retry=True, block=True, sig=None):
+    self.attempted = False
+    if not block and self.proc is not None and self.proc.exitcode is None:
+      # Checkpoints are atomic. Never join a stalled child on a manager tick.
+      try:
+        self.proc.kill()
+      except OSError:
+        pass
+      return None
+    return super().stop(retry, block, sig)
+
+  def get_process_state_msg(self):
+    state = super().get_process_state_msg()
+    state.shouldBeRunning = False  # Preserve PID, running and exit status without a processNotRunning event.
+    return state
+
+
+def insight_onroad(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return started and CP.carFingerprint == "HONDA_INSIGHT" and CP.openpilotLongitudinalControl
 
 def livestream(started: bool, params: Params, CP: car.CarParams) -> bool:
   return params.get_bool("IsLiveStreaming")
@@ -157,7 +187,7 @@ procs = [
   PythonProcess("radard", "openpilot.selfdrive.controls.radard", only_onroad),
   PythonProcess("hardwared", "openpilot.system.hardware.hardwared", always_run),
   PythonProcess("tombstoned", "openpilot.system.tombstoned", always_run, enabled=not PC),
-  PythonProcess("insight_brake_shadow", "openpilot.sunnypilot.selfdrive.car.insight_brake_logs", insight_offroad, enabled=not PC),
+  InsightShadowProcess("insight_brake_shadow", "openpilot.sunnypilot.selfdrive.car.insight_brake_logs", insight_onroad, enabled=not PC),
   PythonProcess("updated", "openpilot.system.updated.updated", only_offroad, enabled=not PC),
   PythonProcess("uploader", "openpilot.system.loggerd.uploader", uploader_ready),
   PythonProcess("statsd", "openpilot.sunnypilot.system.statsd", always_run),
