@@ -68,6 +68,43 @@ def navigation(started: bool, params: Params, CP: car.CarParams) -> bool:
 def only_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
   return not started
 
+class InsightShadowProcess(PythonProcess):
+  attempted = False
+
+  def start(self):
+    if self.attempted or (self.proc is not None and self.proc.exitcode is None):
+      return
+    self.attempted = True  # At most one launch attempt per onroad interval.
+    self.proc = None
+    try:
+      super().start()
+    except Exception:
+      self.proc = None  # Manager must continue even if this worker cannot spawn.
+
+  def stop(self, retry=True, block=True, sig=None):
+    self.attempted = False
+    if self.proc is not None and self.proc.exitcode is None:
+      # Checkpoints are atomic. Never wait on a manager tick, and never
+      # fall back to ManagerProcess.stop's unbounded join during cleanup.
+      try:
+        self.proc.kill()
+        if block:
+          self.proc.join(timeout=0.1)
+      except OSError:
+        pass
+      if self.proc.exitcode is None:
+        return None
+    return super().stop(retry, block, sig)
+
+  def get_process_state_msg(self):
+    state = super().get_process_state_msg()
+    state.shouldBeRunning = False  # Preserve PID, running and exit status without a processNotRunning event.
+    return state
+
+
+def insight_onroad(started: bool, params: Params, CP: car.CarParams) -> bool:
+  return started and CP.carFingerprint == "HONDA_INSIGHT" and CP.openpilotLongitudinalControl
+
 def livestream(started: bool, params: Params, CP: car.CarParams) -> bool:
   return params.get_bool("IsLiveStreaming")
 
@@ -198,5 +235,8 @@ if os.path.exists("../../third_party/copyparty/copyparty-sfx.py"):
   copyparty_args += ["-z"]
   copyparty_args += ["-q"]
   procs += [NativeProcess("copyparty-sfx", "openpilot/third_party/copyparty", ["./copyparty-sfx.py", *copyparty_args], and_(only_offroad, use_copyparty))]
+
+# Start the optional observer after the driving and model processes.
+procs.append(InsightShadowProcess("insight_brake_shadow", "openpilot.sunnypilot.selfdrive.car.insight_brake_logs", insight_onroad, enabled=not PC))
 
 managed_processes = {p.name: p for p in procs}
