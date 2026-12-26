@@ -13,6 +13,7 @@ from opendbc.car.common.pid import PIDController
 from opendbc.car.carlog import carlog
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.insight_response import Response
+from opendbc.car.honda.insight_stop import MAX_SPEED, StopResponse
 from opendbc.car.honda.angle_profiles import angle_profile
 from opendbc.car.honda.honda_meps_angle_mode import ENGAGE_FADE_S, AngleModeSender, angle_mode
 from opendbc.car.honda.meps.protocol import V3_DRIVE, V3_STANDBY
@@ -354,6 +355,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       self.insight_last_propulsion_frame = -3
       self.insight_propulsion_start = 0
       self.response = Response()
+      self.insight_stop_intent = None
+      self.stop_response = StopResponse()
       self.insight_creep_target = 0.
       self.insight_braking = False  # Insight brake request hysteresis state
       self.insight_coast_log = InsightCoastLog()  # logged only
@@ -478,6 +481,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       targetaccel = min(accel, accel + self.brake_pid.i)
     if self.response_active:
       targetaccel = self.response.update(accel, targetaccel, CS.out.vEgo, CS.out.aEgo)
+    requested = targetaccel
     if actuators.longControlState == LongCtrlState.stopping:  # simulate the old stoppingDecelRate of 0.1 m/s^2/s @ 50hz
       # Ramp from zero on a renewed stop, never from the previous positive launch demand.
       targetaccel = max(targetaccel, min(self.last_applied_brake, 0.0) - 0.002)
@@ -489,6 +493,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       available = targetaccel + wind_brake_ms2 * self.windfactor + hill_brake + self.gasalpha
       targetaccel -= max(0., min(self.override_reduction, targetaccel, available))
     self.last_applied_brake = targetaccel
+    # The native ramp keeps its own memory across a temporary brake supplement.
+    targetaccel = self.stop_response.apply(targetaccel, wind_brake_ms2 * self.windfactor + hill_brake + self.gasalpha, requested)
     self.accel = float(np.clip(targetaccel, self.params.BOSCH_ACCEL_MIN, self.params.BOSCH_ACCEL_MAX))
     gas_pedal_force = targetaccel + wind_brake_ms2 * self.windfactor + hill_brake + self.gasalpha
     self.insight_coast_parts = (targetaccel, wind_brake_ms2 * self.windfactor, hill_brake, self.gasalpha)
@@ -502,7 +508,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     ramp_limited = self.gas > max_gas
     self.gas = min(self.gas, max_gas)
 
-    stopping = actuators.longControlState == LongCtrlState.stopping and self.accel <= 0.0
+    stopping = (actuators.longControlState == LongCtrlState.stopping or self.stop_response.retain) and self.accel <= 0.0
     self.stopping_counter = self.stopping_counter + 1 if stopping else 0
 
     self.insight_braking = update_insight_braking(self.insight_braking, gas_pedal_force, bool(CC.longActive))
@@ -555,6 +561,14 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         self.pitch = CC.orientationNED[1]
       insight_active = self._insight_control_active(CC, CS)
       state = CS.out
+      stop_valid = (insight_active and self.insight_gas_offset and self.insight_gas_offset_panda_authority
+                    and actuators.longControlState in (LongCtrlState.pid, LongCtrlState.stopping) and self.override_reduction == 0.
+                    and not (state.regenBraking or state.espActive or state.espDisabled or state.accFaulted or state.canTimeout)
+                    and len(CC.orientationNED) == 3 and abs(CC.orientationNED[1]) < 0.10 and math.isfinite(state.aEgo)
+                    and 0. <= CS.lowspeed_source < MAX_SPEED * 3.6)
+      self.stop_response.observe(now_nanos, self.insight_stop_intent, stop_valid, state.vEgo, state.vEgoRaw, actuators.accel,
+                                 actuators.longControlState == LongCtrlState.stopping, self.insight_braking)
+      self.insight_stop_intent = None
       self.response_active = (
         insight_active and self.insight_gas_offset and self.insight_gas_offset_panda_authority
         and actuators.longControlState in (LongCtrlState.pid, LongCtrlState.stopping) and self.override_reduction == 0.
