@@ -498,7 +498,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     # The native ramp keeps its own memory across a temporary brake supplement.
     targetaccel = self.stop_response.apply(targetaccel, wind_brake_ms2 * self.windfactor + hill_brake + self.gasalpha, requested)
     targetaccel -= self.insight_adaptive.update(CS.out.vEgo, CS.out.vEgoRaw, self.pitch, targetaccel,
-                                               self.response.creep_extra, self.insight_braking)
+                                               self.response.creep_extra, self.insight_braking, self.accel,
+                                               self.last_applied_brake - targetaccel)
     self.accel = float(np.clip(targetaccel, self.params.BOSCH_ACCEL_MIN, self.params.BOSCH_ACCEL_MAX))
     gas_pedal_force = targetaccel + wind_brake_ms2 * self.windfactor + hill_brake + self.gasalpha
     self.insight_coast_parts = (targetaccel, wind_brake_ms2 * self.windfactor, hill_brake, self.gasalpha)
@@ -583,7 +584,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         and math.isfinite(actuators.accel) and abs(state.vEgo - state.vEgoRaw) < 0.28
         and 0. < state.vEgoRaw < 2.65 and 0. < state.vEgo < 2.65 and 0. < CS.lowspeed_source < 2.65 * 3.6)
       moving = self.response_active and actuators.longControlState == LongCtrlState.pid and not self.stop_response.retain
-      self.insight_adaptive.observe(now_nanos, self.insight_stop_intent, moving, actuators.accel)
+      stopping = self.response_active and self.stop_response.acquire and self.insight_braking
+      self.insight_adaptive.observe(now_nanos, self.insight_stop_intent, moving, actuators.accel, stopping)
       self.insight_stop_intent = None
       if not self.response_active or actuators.accel >= 0.:
         self.response.reset()
