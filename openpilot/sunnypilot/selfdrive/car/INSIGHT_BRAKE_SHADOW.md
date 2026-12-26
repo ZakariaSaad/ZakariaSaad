@@ -1,6 +1,18 @@
-# Insight brake response shadow learner
+# Insight adaptive braking and response logging
 
-The observer predicts how much the car will slow after an already transmitted ACC command. It makes a prediction before reading the later motion and learns from completed braking events. The map is research data. No controller reads it.
+The observer predicts how much the car will slow after an already transmitted ACC command. It makes a prediction before reading the later motion and learns from completed braking events. On a signed-offset Insight the controller can use a validated copy of that map on a later start. This build changes active braking.
+
+## How the corrections work
+
+The moving controller reevaluates permission every 10 ms and computes a correction on the 20 ms ACC sends. It requires valid longitudinal control, signed-offset authority, moving PID operation, negative model, planner and control requests, and consistent speeds below 2.65 m/s. The model, plan and control messages must be fresh. A withdrawal clears the moving history, integral and applied correction, including between sends.
+
+- Live feedback compares raw and filtered speed loss over 200 ms with the speed loss requested about 260 ms earlier. A 0.055 m/s² deadband avoids integrating small errors. Extra effort builds for a shortfall and unwinds for excessive braking.
+- The historical correction uses speed and command cells with at least three events across two drives. Only supported neighbors can contribute. It requires a previously asserted brake request, both speeds at least 1 mph, a command between −2.0 and −0.2 m/s², pitch within ±0.025 rad and no joint stop vote. Its target is bounded by the measured shortfall from the preceding send and 0.16 m/s². The contribution slews back down as the shortfall disappears.
+- Live and historical corrections share 0.30 m/s² with the existing timed creep adjustment. The moving correction tapers near rest and the upper speed boundary. It never weakens the underlying braking request. The separate stopping recovery and hold logic has its own bounds and takes over when moving correction is disabled.
+
+At startup, card reads the saved checkpoint once before the control loop. This path requires the same Git commit and a valid checkpoint at most 30 days old. Replay ignores the device file. A missing or rejected checkpoint leaves live feedback available. A new build needs its own eligible history. The worker continues learning from actual transmitted commands during the drive. There is no in-drive file refresh or dependency on the worker staying alive.
+
+In a full-rate log, look for `insightBrakePrior` at startup and `insightBrakeAdaptive` during applied moving correction. The latter reports filtered speed in m/s, the ramped historical term, net feedback and total moving trim in m/s². A positive trim adds braking. The components exclude the timed creep adjustment and stopping controller. These are sampled diagnostic messages, so short corrections can be missed.
 
 ## Running on-road
 
@@ -37,4 +49,4 @@ The worker atomically replaces `/data/insight_brake_shadow/state.json` after eac
 
 ## Tests
 
-Run `python -m pytest openpilot/sunnypilot/selfdrive/car/tests/test_insight_brake_shadow.py openpilot/system/manager/test/test_insight_shadow.py` in the project environment. Test prediction accuracy, log recovery, process failure and command isolation separately. Offline tests cannot establish device timing or a stopping benefit.
+Run `python -m pytest openpilot/sunnypilot/selfdrive/car/tests/test_insight_brake_shadow.py openpilot/sunnypilot/selfdrive/car/tests/test_insight_brake_prior.py openpilot/system/manager/test/test_insight_shadow.py` in the project environment. Test prediction accuracy, log recovery, process failure and active correction separately. Run the Honda controller and safety tests in the pinned opendbc checkout as well. Offline tests cannot establish device timing or a stopping benefit.

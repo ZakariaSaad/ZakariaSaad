@@ -29,6 +29,7 @@ from openpilot.selfdrive.car.helpers import convert_to_capnp
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
 from openpilot.sunnypilot.selfdrive.car import insight_gas_offset_drive as insight_offset
+from openpilot.sunnypilot.selfdrive.car.insight_brake_prior import load_brake_prior
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps import atm_settings
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.atm_fault_text import FaultTextPublisher
 
@@ -184,6 +185,12 @@ class Car:
     self.insight_offset_selected = insight_offset.selected(self.CP)
     if self.insight_offset_selected:
       self.insight_sm = messaging.SubMaster(['modelV2', 'longitudinalPlan', 'radarState'])
+      # The existing log worker learns from completed events. Freeze one
+      # validated snapshot here, before controls start, never on the CAN path.
+      if controller_available and not REPLAY:
+        controller = cast("HondaCarController", self.CI.CC)
+        controller.insight_adaptive.prior = load_brake_prior(os.environ.get("GIT_COMMIT", ""), self.params.get("CurrentRoute") or "")
+        cloudlog.debug({"event": "insightBrakePrior", "loaded": controller.insight_adaptive.prior is not None})
     insight_offset.seal_configuration(self.params, self.CP, drive_id)
 
     # Write previous route's CarParams
