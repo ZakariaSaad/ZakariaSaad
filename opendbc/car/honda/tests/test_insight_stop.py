@@ -3,6 +3,8 @@ from types import SimpleNamespace as NS
 import pytest
 
 from opendbc.car import structs
+from opendbc.car.honda.carcontroller import CarController
+from opendbc.car.honda.carstate import CarState
 from opendbc.car.honda.insight_stop import StopResponse, classify, stop_intent
 from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.tests.insight_helpers import eps, startup
@@ -27,12 +29,14 @@ def test_intent_freshness_and_horizon():
   assert stop_intent(sm, controls, NOW).quiet
   for stream in (sm, controls):
     for topic in stream:
-      for field, value in ((stream.valid, False), (stream.alive, False), (stream.logMonoTime, 0),
-                           (stream.logMonoTime, NOW + 1), (stream.logMonoTime, NOW - 150_000_001)):
-        old = field[topic]
-        field[topic] = value
+      for flags in (stream.valid, stream.alive):
+        flags[topic] = False
         assert stop_intent(sm, controls, NOW) is None
-        field[topic] = old
+        flags[topic] = True
+      for stamp in (0, NOW + 1, NOW - 150_000_001):
+        stream.logMonoTime[topic] = stamp
+        assert stop_intent(sm, controls, NOW) is None
+        stream.logMonoTime[topic] = NOW
   plan.modelMonoTime = NOW - 150_000_001
   assert stop_intent(sm, controls, NOW) is None
   plan.modelMonoTime = NOW
@@ -158,6 +162,8 @@ def test_brake_and_standstill_on_wire(tmp_path, monkeypatch, withdraw):
   cp, sp = startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=True)
   ci = CarInterface(cp, sp)
   ctrl = ci.CC
+  assert isinstance(ctrl, CarController)
+  assert isinstance(ci.CS, CarState)
   ctrl.insight_gas_offset_panda_ready = ctrl.insight_gas_offset_panda_authority = True
   ci.update([(TICK, [])])
   state = ci.CS.out

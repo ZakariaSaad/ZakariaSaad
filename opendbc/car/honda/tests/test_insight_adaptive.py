@@ -3,6 +3,8 @@ import math
 import pytest
 
 from opendbc.car import structs
+from opendbc.car.honda.carcontroller import CarController
+from opendbc.car.honda.carstate import CarState
 from opendbc.car.honda.insight_adaptive import AdaptiveBrake
 from opendbc.car.honda.insight_stop import classify
 from opendbc.car.honda.interface import CarInterface
@@ -107,6 +109,8 @@ def test_live_controller_withdrawal_between_packets(tmp_path, monkeypatch, withd
   cp, sp = startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=True)
   ci = CarInterface(cp, sp)
   c = ci.CC
+  assert isinstance(c, CarController)
+  assert isinstance(ci.CS, CarState)
   a = c.insight_adaptive
   c.insight_gas_offset_panda_ready = c.insight_gas_offset_panda_authority = True
   ci.update([(TICK, [])])
