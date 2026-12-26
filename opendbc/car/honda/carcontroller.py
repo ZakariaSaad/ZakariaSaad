@@ -12,6 +12,7 @@ from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, DT_CTRL, rate_limit, m
 from opendbc.car.common.pid import PIDController
 from opendbc.car.carlog import carlog
 from opendbc.car.honda import hondacan
+from opendbc.car.honda.insight_adaptive import AdaptiveBrake
 from opendbc.car.honda.insight_response import Response
 from opendbc.car.honda.insight_stop import MAX_SPEED, StopResponse
 from opendbc.car.honda.angle_profiles import angle_profile
@@ -357,6 +358,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       self.response = Response()
       self.insight_stop_intent = None
       self.stop_response = StopResponse()
+      self.insight_adaptive = AdaptiveBrake()
       self.insight_creep_target = 0.
       self.insight_braking = False  # Insight brake request hysteresis state
       self.insight_coast_log = InsightCoastLog()  # logged only
@@ -495,6 +497,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.last_applied_brake = targetaccel
     # The native ramp keeps its own memory across a temporary brake supplement.
     targetaccel = self.stop_response.apply(targetaccel, wind_brake_ms2 * self.windfactor + hill_brake + self.gasalpha, requested)
+    targetaccel -= self.insight_adaptive.update(CS.out.vEgo, CS.out.vEgoRaw, self.pitch, targetaccel,
+                                               self.response.creep_extra, self.insight_braking)
     self.accel = float(np.clip(targetaccel, self.params.BOSCH_ACCEL_MIN, self.params.BOSCH_ACCEL_MAX))
     gas_pedal_force = targetaccel + wind_brake_ms2 * self.windfactor + hill_brake + self.gasalpha
     self.insight_coast_parts = (targetaccel, wind_brake_ms2 * self.windfactor, hill_brake, self.gasalpha)
@@ -521,6 +525,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
                                               self.insight_coast_parts)
     if coast_msg is not None:
       carlog.info(coast_msg)
+    if self.frame % 26 == 0 and self.insight_adaptive.trim > 0.:
+      carlog.info("insightBrakeAdaptive speed=%.3f prior=%.4f feedback=%.4f trim=%.4f", CS.out.vEgo, self.insight_adaptive.feed,
+                  self.insight_adaptive.trim - self.insight_adaptive.feed, self.insight_adaptive.trim)
     # lowspeed_source is the Insight's last ENGINE_DATA.XMISSION_SPEED, also checked by Panda.
     use_offset = (self.insight_gas_offset and propulsion and actuators.longControlState == LongCtrlState.pid
                   and CS.lowspeed_source > 0 and not CS.out.standstill)
@@ -568,7 +575,6 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
                     and 0. <= CS.lowspeed_source < MAX_SPEED * 3.6)
       self.stop_response.observe(now_nanos, self.insight_stop_intent, stop_valid, state.vEgo, state.vEgoRaw, actuators.accel,
                                  actuators.longControlState == LongCtrlState.stopping, self.insight_braking)
-      self.insight_stop_intent = None
       self.response_active = (
         insight_active and self.insight_gas_offset and self.insight_gas_offset_panda_authority
         and actuators.longControlState in (LongCtrlState.pid, LongCtrlState.stopping) and self.override_reduction == 0.
@@ -576,6 +582,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         and len(CC.orientationNED) == 3 and abs(CC.orientationNED[1]) < 0.10 and math.isfinite(state.aEgo)
         and math.isfinite(actuators.accel) and abs(state.vEgo - state.vEgoRaw) < 0.28
         and 0. < state.vEgoRaw < 2.65 and 0. < state.vEgo < 2.65 and 0. < CS.lowspeed_source < 2.65 * 3.6)
+      moving = self.response_active and actuators.longControlState == LongCtrlState.pid and not self.stop_response.retain
+      self.insight_adaptive.observe(now_nanos, self.insight_stop_intent, moving, actuators.accel)
+      self.insight_stop_intent = None
       if not self.response_active or actuators.accel >= 0.:
         self.response.reset()
       else:

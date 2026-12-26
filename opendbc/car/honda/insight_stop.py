@@ -16,6 +16,8 @@ class StopIntent(NamedTuple):
   quiet: bool
   slowing: bool
   forecast: float
+  plan: float
+  model: float
 
 
 def classify(plan, model, plan_stop, model_stop, forecast):
@@ -24,7 +26,7 @@ def classify(plan, model, plan_stop, model_stop, forecast):
   # Missing projections cannot authorize retention, even at zero measured speed.
   speed = abs(forecast) if forecast is not None and math.isfinite(forecast) else math.inf
   return StopIntent(plan_stop and model_stop, max(plan, model) < 0.05 and speed < 0.05,
-                    max(plan, model) < -0.01, speed)
+                    max(plan, model) < -0.01, speed, plan, model)
 
 
 def stop_intent(sm, controls, now_ns):
