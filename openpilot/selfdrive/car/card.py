@@ -2,6 +2,7 @@
 import os
 import time
 import threading
+from typing import TYPE_CHECKING, cast
 
 import openpilot.cereal.messaging as messaging
 
@@ -30,6 +31,9 @@ from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfac
 from openpilot.sunnypilot.selfdrive.car import insight_gas_offset_drive as insight_offset
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps import atm_settings
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.atm_fault_text import FaultTextPublisher
+
+if TYPE_CHECKING:
+  from opendbc.car.honda.carcontroller import CarController as HondaCarController
 
 REPLAY = "REPLAY" in os.environ
 
@@ -310,9 +314,10 @@ class Car:
         self.insight_sm.update(0)
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       if self.insight_offset_selected:
-        self.CI.CC.insight_stop_intent = stop_intent(self.insight_sm, self.sm, now_nanos)
+        controller = cast("HondaCarController", self.CI.CC)
+        controller.insight_stop_intent = stop_intent(self.insight_sm, self.sm, now_nanos)
         eligible = no_lead_decel(self.insight_sm, self.sm, now_nanos)
-        self.CI.CC.insight_creep_target = self.insight_sm['longitudinalPlan'].aTarget if eligible else 0.
+        controller.insight_creep_target = self.insight_sm['longitudinalPlan'].aTarget if eligible else 0.
       self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
