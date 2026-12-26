@@ -19,6 +19,7 @@ from opendbc.car.carlog import carlog
 from opendbc.car.fw_versions import ObdCallback
 from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.honda.insight_response import no_lead_decel
+from opendbc.car.honda.insight_stop import stop_intent
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
@@ -309,6 +310,7 @@ class Car:
         self.insight_sm.update(0)
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       if self.insight_offset_selected:
+        self.CI.CC.insight_stop_intent = stop_intent(self.insight_sm, self.sm, now_nanos)
         eligible = no_lead_decel(self.insight_sm, self.sm, now_nanos)
         self.CI.CC.insight_creep_target = self.insight_sm['longitudinalPlan'].aTarget if eligible else 0.
       self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos)
