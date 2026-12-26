@@ -2,6 +2,7 @@
 import os
 import time
 import threading
+from typing import TYPE_CHECKING, cast
 
 import openpilot.cereal.messaging as messaging
 
@@ -19,6 +20,7 @@ from opendbc.car.carlog import carlog
 from opendbc.car.fw_versions import ObdCallback
 from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.honda.insight_response import no_lead_decel
+from opendbc.car.honda.insight_stop import stop_intent
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
@@ -27,8 +29,12 @@ from openpilot.selfdrive.car.helpers import convert_to_capnp
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
 from openpilot.sunnypilot.selfdrive.car import insight_gas_offset_drive as insight_offset
+from openpilot.sunnypilot.selfdrive.car.insight_brake_prior import load_brake_prior
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps import atm_settings
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.atm_fault_text import FaultTextPublisher
+
+if TYPE_CHECKING:
+  from opendbc.car.honda.carcontroller import CarController as HondaCarController
 
 REPLAY = "REPLAY" in os.environ
 
@@ -179,6 +185,12 @@ class Car:
     self.insight_offset_selected = insight_offset.selected(self.CP)
     if self.insight_offset_selected:
       self.insight_sm = messaging.SubMaster(['modelV2', 'longitudinalPlan', 'radarState'])
+      # The existing log worker learns from completed events. Freeze one
+      # validated snapshot here, before controls start, never on the CAN path.
+      if controller_available and not REPLAY:
+        controller = cast("HondaCarController", self.CI.CC)
+        controller.insight_adaptive.prior = load_brake_prior(os.environ.get("GIT_COMMIT", ""), self.params.get("CurrentRoute") or "")
+        cloudlog.debug({"event": "insightBrakePrior", "loaded": controller.insight_adaptive.prior is not None})
     insight_offset.seal_configuration(self.params, self.CP, drive_id)
 
     # Write previous route's CarParams
@@ -309,8 +321,10 @@ class Car:
         self.insight_sm.update(0)
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       if self.insight_offset_selected:
+        controller = cast("HondaCarController", self.CI.CC)
+        controller.insight_stop_intent = stop_intent(self.insight_sm, self.sm, now_nanos)
         eligible = no_lead_decel(self.insight_sm, self.sm, now_nanos)
-        self.CI.CC.insight_creep_target = self.insight_sm['longitudinalPlan'].aTarget if eligible else 0.
+        controller.insight_creep_target = self.insight_sm['longitudinalPlan'].aTarget if eligible else 0.
       self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
