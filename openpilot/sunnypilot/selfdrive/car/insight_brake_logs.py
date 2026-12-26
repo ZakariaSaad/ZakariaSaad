@@ -7,10 +7,11 @@ import os
 import re
 import struct
 import time
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
 
 from openpilot.sunnypilot.selfdrive.car.insight_brake_shadow import Model, Observer, Sample
+from openpilot.sunnypilot.selfdrive.car.insight_brake_tracking import Tracking
 
 
 class Shadow:
@@ -20,6 +21,7 @@ class Shadow:
     self.send = send
     self.persist = persist
     self.observer = Observer(model, self._score)
+    self.tracking = Tracking(model, self._report)
     self.next_snapshot = -math.inf
     self.totals = Counter()
     self.changed: set[str] = set()
@@ -43,17 +45,22 @@ class Shadow:
   def snapshot(self, t):
     if t >= self.next_snapshot:
       self.next_snapshot = t + 30.
-      self._report("snapshot", t, grid=self.model.summary(), counts=dict(self.observer.counts))
+      self._report("snapshot", t, grid=self.model.summary(), counts=dict(self.observer.counts),
+                   context=self.model.context_summary(), tracking_counts=dict(self.tracking.counts))
 
-  def _updated(self):
-    if self.observer.counts["events"] == self.last_update:
+  def _updated(self, context):
+    brake = self.observer.counts["events"] != self.last_update
+    if not (brake or context):
       return
-    self.last_update = self.observer.counts["events"]
-    n = self.totals.pop("windows")
-    means = {key: value / n for key, value in self.totals.items()}
-    self._report("brake", self.time, windows=n, means=means, grid=self.model.summary(self.changed))
-    self.totals.clear()
-    self.changed.clear()
+    if brake:
+      self.last_update = self.observer.counts["events"]
+      n = self.totals.pop("windows")
+      means = {key: value / n for key, value in self.totals.items()}
+      self._report("brake", self.time, windows=n, means=means, grid=self.model.summary(self.changed))
+      self.totals.clear()
+      self.changed.clear()
+    if context:
+      self._report("context", self.time, context=self.model.context_summary(), tracking_counts=dict(self.tracking.counts))
     if self.persist is not None:
       try:
         self.persist(self.model, self.time)
@@ -65,60 +72,86 @@ class Shadow:
       self.time = sample.t
       self.snapshot(sample.t)
     self.observer.observe(sample)
-    self._updated()
+    context = sample.t - self.tracking.last_vote > 1. and self.tracking.commit()
+    self.tracking.observe(sample)
+    self._updated(context)
 
   def finish(self):
     self.observer.finish()
-    self._updated()
+    self.tracking.reset()
+    self._updated(self.tracking.commit())
 
 
 def samples(rows, snapshot_at=None):
   """Only label echoed sends. A missing send or echo breaks continuity."""
   latest = {}
+  models = deque(maxlen=6)
   snapshot = None
   pending = None
   interrupted = False
+  monitor_interrupted = False
   for t, kind, value in rows:
     if kind == "echo":
       if pending is not None:
         data, sample = pending
-        valid = sample.valid and data == value and 0. < t - sample.t <= .020
-        yield sample._replace(valid=valid)
+        echo = data == value and 0. < t - sample.t <= .020
+        yield sample._replace(valid=sample.valid and echo, monitor_valid=sample.monitor_valid and echo)
         pending = None
     elif kind == "send":
       if pending is not None:
-        yield pending[1]._replace(valid=False)
+        yield pending[1]._replace(valid=False, monitor_valid=False)
         pending = None
       if snapshot is None or "plan" not in latest:
         interrupted = True
         continue
-      ts, (v, raw, a, ok), tc, (cc, pitch, active, pid, enabled), moving = snapshot
+      ts, state, tc, control, moving = snapshot
+      v, raw, a, ok = state[:4]
+      cc, pitch, active, pid, enabled = control[:5]
       tp, plan = latest["plan"]
       ta, allowed = latest.get("authority", (-math.inf, False))
-      valid = (ok and enabled and allowed and moving and not interrupted and t - ts <= .030 and t - tc <= .040
-               and t - tp <= .150 and t - ta <= .25)
-      interrupted = False
+      fresh = enabled and allowed and t - ts <= .030 and t - tc <= .040 and t - tp <= .150 and t - ta <= .25
+      valid = fresh and ok and moving and not interrupted
+      # Keep the stable moving-brake gate intact. A zero speed or stopping state
+      # is meaningful to the separate roll observer, including across a relatch.
+      ti, (stop, source) = latest.get("intent", (-math.inf, (False, -math.inf)))
+      # A model frame may arrive before its plan. Pair by source timestamp,
+      # and veto a newer reversal of intent while that plan is still in flight.
+      model_stop, accel, projected = next((v for ts_model, v in reversed(models) if ts_model == source), (False, math.nan, math.nan))
+      newer = models[-1][1] if models else None
+      monitor = (fresh and not monitor_interrupted and len(state) > 4 and state[4] and len(control) > 5 and control[5]
+                 and ti == tp and source <= tp and 0. <= t - source <= .15 and math.isfinite(accel)
+                 and newer is not None and math.isfinite(newer[1]) and newer[0] == model_stop
+                 and (model_stop or (newer[1] < 0.) == (accel < 0.)))
+      interrupted = monitor_interrupted = False
       cmd = (int.from_bytes(value[3:5], "big", signed=True) >> 5) * .01
       gas = int.from_bytes(value[:2], "big", signed=True)
       flags = value[4]
       pending = value, Sample(t, v, raw, a, pitch, cc, cmd, gas, bool(flags & 4), bool(flags & 8), bool(flags & 16),
-                              active, pid, valid, plan)
+                              active, pid, valid, plan, stop, model_stop, accel, projected, monitor)
     elif kind == "state":
       if snapshot_at is not None:
         snapshot_at(t)  # Still report the map if longitudinal control is inactive.
       # card samples carControl before publishing carState. Keep that ordering.
       interrupted |= not value[3]
+      monitor_interrupted |= len(value) < 5 or not value[4]
       if "control" in latest:
         tm, moving = latest.get("moving", (-math.inf, False))
         snapshot = (t, value, *latest["control"], moving and t - tm <= .050)
     else:
       if kind == "control":
         interrupted |= not (value[2] and value[3] and value[4])
+        monitor_interrupted |= not (value[2] and value[4] and len(value) > 5 and value[5])
       elif kind in ("moving", "authority"):
         interrupted |= not value
+        monitor_interrupted |= kind == "authority" and not value
+      elif kind == "model":
+        models.append((t, value))
+        monitor_interrupted |= not math.isfinite(value[1])
+      elif kind == "plan":
+        monitor_interrupted |= not math.isfinite(value)
       latest[kind] = t, value
   if pending is not None:
-    yield pending[1]._replace(valid=False)
+    yield pending[1]._replace(valid=False, monitor_valid=False)
 
 
 def save(path, data):
@@ -231,14 +264,23 @@ def readings(source, commit, profile_ok):
     elif k == "carControl":
       c = e.carControl
       pitch = c.orientationNED[1] if len(c.orientationNED) == 3 else math.nan
-      yield (t, "control", (c.actuators.accel, pitch, c.longActive, c.actuators.longControlState == "pid", e.valid and c.enabled))
+      state = c.actuators.longControlState
+      yield (t, "control", (c.actuators.accel, pitch, c.longActive, state == "pid", e.valid and c.enabled, state in ("pid", "stopping")))
+    elif k == "modelV2":
+      model = e.modelV2
+      action, velocity = model.action, model.velocity
+      # Log the forecast as context only. Never use future measured motion.
+      projected = velocity.x[14] if len(velocity.x) > 14 and len(velocity.t) > 14 and abs(velocity.t[14] - 1.914) < .01 else math.nan
+      yield (t, "model", (action.shouldStop, action.desiredAcceleration if e.valid else math.nan, projected))
     elif k == "longitudinalPlan":
-      yield (t, "plan", e.longitudinalPlan.aTarget if e.valid else math.nan)
+      plan = e.longitudinalPlan
+      yield (t, "plan", plan.aTarget if e.valid else math.nan)
+      yield (t, "intent", (plan.shouldStop, plan.modelMonoTime * 1e-9))
     elif k == "carState":
       z = e.carState
-      valid = e.valid and z.canValid and not (z.standstill or z.gasPressed or z.brakePressed or z.brakeHoldActive or z.parkingBrake or
+      valid = e.valid and z.canValid and not (z.gasPressed or z.brakePressed or z.brakeHoldActive or z.parkingBrake or
                                              z.regenBraking or z.espDisabled or z.espActive or z.stockAeb or z.accFaulted or z.canTimeout)
-      yield (t, "state", (z.vEgo, z.vEgoRaw, z.aEgo, valid))
+      yield (t, "state", (z.vEgo, z.vEgoRaw, z.aEgo, valid and not z.standstill, valid))
     elif k == "can" and e.valid:
       for p in e.can:
         if p.address == 0x158 and p.src == 1:

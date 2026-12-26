@@ -15,7 +15,8 @@ KNOTS = (.33, .60, .83, 1.23, 1.55, 2.05, 2.65)
 LOSS = (.62, .42, .22, .19, .16, .09, .06)
 MEMORY = 32  # independent event medians per cell
 MAX_AGE = 20  # drives
-SCHEMA = 1
+SCHEMA = 2
+CONTEXTS = {"delay_onset", "delay_reapply", "stop_on", "stop_off"} | {f"{mode}_{i}" for mode in ("coast", "offset") for i in range(len(SPEED))}
 
 
 class Sample(NamedTuple):
@@ -34,6 +35,11 @@ class Sample(NamedTuple):
   pid: bool
   valid: bool
   plan: float
+  stop: bool = False
+  model_stop: bool = False
+  model_accel: float = math.nan
+  projected: float = math.nan
+  monitor_valid: bool = False
 
 
 def weights(grid, value):
@@ -64,10 +70,25 @@ class Model:
   def __init__(self):
     self.drive = 0
     self.cells: dict[str, list[tuple[int, float]]] = {}
+    self.context: dict[str, list[tuple[int, float]]] = {}
 
   def start_drive(self):
     self.drive += 1
-    self.cells = {k: [(n, x) for n, x in rows if self.drive - n < MAX_AGE] for k, rows in self.cells.items()}
+    for table in (self.cells, self.context):
+      for key, rows in table.items():
+        table[key] = [(n, x) for n, x in rows if self.drive - n < MAX_AGE]
+
+  def update_context(self, key, value):
+    self.context[key] = (self.context.get(key, []) + [(self.drive, value)])[-MEMORY:]
+
+  def context_summary(self):
+    result = {}
+    for key, rows in self.context.items():
+      if rows:
+        values = [x for _, x in rows]
+        result[key] = {"events": len(rows), "drives": len({n for n, _ in rows}), "median": median(values),
+                       "mean": sum(values) / len(values), "spread": pstdev(values)}
+    return result
 
   def update(self, key, values):
     # Bound influence without censoring real poor outcomes from the evaluation.
@@ -97,7 +118,7 @@ class Model:
     return Prediction(fixed, fixed + delta, confidence, events, drives)
 
   def dump(self):
-    return {"version": SCHEMA, "drive": self.drive, "cells": self.cells}
+    return {"version": SCHEMA, "drive": self.drive, "cells": self.cells, "context": self.context}
 
   def summary(self, keys=None):
     """Human-readable grid, including uncertainty and the faded prediction at each center."""
@@ -116,16 +137,19 @@ class Model:
     if data['version'] != SCHEMA or type(data['drive']) is not int or not 0 <= data['drive'] < 10**9:
       raise ValueError("invalid brake shadow version or drive")
     model.drive = data['drive']
-    for key, rows in data['cells'].items():
-      if key not in {f"{i},{j}" for i in range(len(SPEED)) for j in range(len(EFFORT))} or len(rows) > MEMORY:
-        raise ValueError("invalid cell")
-      last = 0
-      for n, x in rows:
-        if (type(n) is not int or not last <= n <= model.drive or model.drive - n >= MAX_AGE
-            or type(x) not in (float, int) or not -1. <= x <= 1.):
-          raise ValueError("invalid observation")
-        model.cells.setdefault(key, []).append((n, float(x)))
-        last = n
+    grid = {f"{i},{j}" for i in range(len(SPEED)) for j in range(len(EFFORT))}
+    for name, allowed, table in (("cells", grid, model.cells), ("context", CONTEXTS, model.context)):
+      for key, rows in data[name].items():
+        if key not in allowed or len(rows) > MEMORY:
+          raise ValueError("invalid cell")
+        last = 1
+        for n, x in rows:
+          if (type(n) is not int or not last <= n <= model.drive or model.drive - n >= MAX_AGE
+              or type(x) not in (float, int) or not -1. <= x <= 1.
+              or (key.startswith("stop_") and x not in (0., 1.)) or (key.startswith("delay_") and not 0. < x <= .8)):
+            raise ValueError("invalid observation")
+          table.setdefault(key, []).append((n, float(x)))
+          last = n
     return model
 
 
