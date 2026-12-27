@@ -21,12 +21,20 @@ class Messages(dict):
     self.valid = dict.fromkeys(self, True)
 
 
-def test_intent_freshness_and_horizon():
+@pytest.mark.parametrize("departure", [False, True])
+def test_intent_freshness_and_horizon(departure):
   velocity = NS(x=[.002] * 33, t=[1.9140625] * 33)
   model = NS(action=NS(desiredAcceleration=.014, shouldStop=False), velocity=velocity)
   plan = NS(aTarget=-.002, shouldStop=False, modelMonoTime=NOW)
   sm, controls = Messages(modelV2=model, longitudinalPlan=plan), Messages(carControl=None)
   assert stop_intent(sm, controls, NOW).quiet
+  if departure:
+    plan.aTarget, model.action.desiredAcceleration = .3, .2
+    assert stop_intent(sm, controls, NOW).departing
+    plan.shouldStop = True
+    assert not stop_intent(sm, controls, NOW).departing
+    plan.shouldStop = False
+  # Freshness applies to departure samples just as it does to a quiet hold.
   for stream in (sm, controls):
     for topic in stream:
       for flags in (stream.valid, stream.alive):
@@ -40,6 +48,7 @@ def test_intent_freshness_and_horizon():
   plan.modelMonoTime = NOW - 150_000_001
   assert stop_intent(sm, controls, NOW) is None
   plan.modelMonoTime = NOW
+  plan.aTarget, model.action.desiredAcceleration = -.002, .014
   for field, bad in (("x", []), ("t", []), ("t", [.3] * 33), ("x", [float("nan")] * 33)):
     old = getattr(velocity, field)
     setattr(velocity, field, bad)

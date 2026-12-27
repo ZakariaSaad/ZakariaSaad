@@ -18,15 +18,21 @@ class StopIntent(NamedTuple):
   forecast: float
   plan: float
   model: float
+  departing: bool = False
 
 
 def classify(plan, model, plan_stop, model_stop, forecast):
-  if not math.isfinite(plan) or not math.isfinite(model) or max(plan, model) >= 0.10:
+  return classify_motion(plan, model, plan_stop, model_stop, forecast) if max(plan, model) < .10 else None
+
+
+def classify_motion(plan, model, plan_stop, model_stop, forecast):
+  if not math.isfinite(plan) or not math.isfinite(model):
     return None
   # Missing projections cannot authorize retention, even at zero measured speed.
   speed = abs(forecast) if forecast is not None and math.isfinite(forecast) else math.inf
   return StopIntent(plan_stop and model_stop, max(plan, model) < 0.05 and speed < 0.05,
-                    max(plan, model) < -0.01, speed, plan, model)
+                    max(plan, model) < -0.01, speed, plan, model,
+                    not plan_stop and not model_stop and min(plan, model) > 0.)
 
 
 def stop_intent(sm, controls, now_ns):
@@ -39,7 +45,7 @@ def stop_intent(sm, controls, now_ns):
     return None
   velocity = model.velocity
   forecast = velocity.x[14] if len(velocity.x) > 14 and len(velocity.t) > 14 and abs(velocity.t[14] - 1.914) < 0.01 else None
-  return classify(plan.aTarget, model.action.desiredAcceleration, plan.shouldStop, model.action.shouldStop, forecast)
+  return classify_motion(plan.aTarget, model.action.desiredAcceleration, plan.shouldStop, model.action.shouldStop, forecast)
 
 
 class StopResponse:
@@ -55,7 +61,8 @@ class StopResponse:
     # Check at 100 Hz, including the ticks between ACC sends.
     if self.last_ns and not 0 < now_ns - self.last_ns <= 50_000_000:
       self.reset()
-    if (not valid or intent is None or not (-0.10 <= speed < MAX_SPEED and 0. <= raw < MAX_SPEED)
+    if (not valid or intent is None or max(intent.plan, intent.model) >= .10
+        or not (-0.10 <= speed < MAX_SPEED and 0. <= raw < MAX_SPEED)
         or abs(speed - raw) >= 0.28 or not math.isfinite(accel) or now_ns <= 0):
       self.reset()
       return

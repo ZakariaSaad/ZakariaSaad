@@ -22,15 +22,15 @@ def send(a, i, *, v=1., raw=None, target=-.4, model=-.4, accel=-.4, pitch=0., co
 
 def test_feedback_uses_delayed_velocity_and_unwinds():
   a = AdaptiveBrake()
-  assert all(send(a, i) == 0 for i in range(23))
-  for i in range(23, 65):
+  assert all(send(a, i, v=1.5) == 0 for i in range(23))
+  for i in range(23, 80):
     old = a.trim
-    assert 0 <= send(a, i) - old <= .010001
-  assert a.trim == pytest.approx(.30)
+    assert 0 <= send(a, i, v=1.5) - old <= .010001
+  assert a.trim == pytest.approx(.50)
   # Measured deceleration exceeds the demand. Remove extra effort, never reduce native braking.
-  for i in range(65, 100):
+  for i in range(80, 125):
     old = a.trim
-    assert 0 <= send(a, i, v=1. - (i - 64) * .02) and old - a.trim <= .018001
+    assert 0 <= send(a, i, v=1.5 - (i - 79) * .02) and old - a.trim <= .018001
   assert a.trim == 0.
 
 
@@ -93,13 +93,15 @@ def test_shared_budget_taper_and_floor():
   a.prior = lambda speed, cmd: .16
   for i in range(80):
     send(a, i)
-  assert a.trim == pytest.approx(.3)
-  assert send(a, 80, v=2.55) == pytest.approx(.05)
-  assert send(a, 81, v=.06) <= .015001
-  assert send(a, 82, v=.20, creep=.30) == 0.
-  for i in range(83, 120):
+  assert a.trim == pytest.approx(.50)
+  assert send(a, 80, v=2.55) == pytest.approx(.50 / 6)
+  assert send(a, 81, v=.06) == pytest.approx(.025)
+  for i in range(82, 162):
+    assert 0. <= send(a, i, v=.35, creep=.30) <= .20
+  assert a.trim == pytest.approx(.20)
+  for i in range(162, 200):
     assert 0. <= send(a, i, command=-3.46) <= .040001
-  assert send(a, 120, command=-3.5) == 0.
+  assert send(a, 200, command=-3.5) == 0.
 
 
 @pytest.mark.parametrize("withdraw", ["stale", "go", "stopping", "gasPressed", "brakePressed", "stockAeb", "regenBraking",
@@ -159,11 +161,11 @@ def test_live_controller_withdrawal_between_packets(tmp_path, monkeypatch, withd
 def test_confirmed_stop_transfers_only_live_feedback(interrupt):
   a = AdaptiveBrake()
   a.prior = lambda speed, cmd: .10
-  for i in range(60):
+  for i in range(52):
     send(a, i)
   live = a.trim - a.feed
   assert live > a.feed > 0.
-  now = NOW + 119 * TICK
+  now = NOW + 103 * TICK
   stop = classify(-.2, -.2, True, True, 0.)
   a.observe(now, stop, False, -.5, stopping=True)
   assert a.carry == pytest.approx(live)
@@ -195,10 +197,11 @@ def test_confirmed_stop_transfers_only_live_feedback(interrupt):
 ])
 def test_carry_cannot_deepen_braking_or_stack(previous, creep, recovery, expected):
   a = AdaptiveBrake()
-  for i in range(65):
+  for i in range(80):
     send(a, i, v=.32)
-  assert a.trim == pytest.approx(.30)
-  a.observe(NOW + 130 * TICK, classify(-.2, -.2, True, True, .1), False, -.5, stopping=True)
+  assert a.trim == pytest.approx(.50)
+  a.observe(NOW + 160 * TICK, classify(-.2, -.2, True, True, .1), False, -.5, stopping=True)
+  assert a.carry == pytest.approx(.30)
   assert a.update(.30, .30, 0., -.8, creep, True, previous, recovery) == pytest.approx(expected)
 
 

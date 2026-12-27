@@ -7,25 +7,49 @@ from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.tests.insight_helpers import eps, startup
 
 
+# Interpolated speed gains used by the response and on-wire tests below.
+GAIN_033 = .12 - .03 * .02 / .19
+GAIN_060 = .17 - .07 / 3
+
+
 def test_response_taper_and_return_to_native():
   r = Response()
-  assert r.update(-.30, -.32, .33, 0.) == pytest.approx(-.92)
-  assert r.update(-.15, -.16, .33, 0.) == pytest.approx(-.57625)
+  assert r.update(-.30, -.32, .33, 0.) == pytest.approx(-.92 - GAIN_033 * .98125)
+  assert r.update(-.15, -.16, .33, 0.) == pytest.approx(-.57625 - GAIN_033 * .30)
   assert r.update(-.50, -.52, 2.65, 0.) == pytest.approx(-.52)
   assert r.update(.10, .10, .10, 0.) == pytest.approx(.06)
   assert r.update(.50, .50, .65, 0.) == pytest.approx(.50)
   assert r.update(.50, -.10, .10, 0.) == pytest.approx(-.10)
 
 
-@pytest.mark.parametrize("speed,scale", [(.33, .95), (.45, .95), (.64, .875), (.83, .80), (1., .80)])
-def test_gentle_braking_speed_fade(speed, scale):
+@pytest.mark.parametrize("speed,scale,gain", [
+  (.33, .95, GAIN_033), (.45, .95, .145), (.64, .875, .128), (.83, .80, .0584), (1., .80, .05 / 3),
+])
+def test_gentle_braking_speed_fade(speed, scale, gain):
   r = Response()
-  # Compare the compensation with the full correction at the same speed.
-  loss = -.30 - r.update(-.30, -.30, speed, 0.)
-  assert r.update(-.24, -.24, speed, 0.) == pytest.approx(-.24 - scale * loss)
+  # Only the base loss tapers. The surface already scales with demand.
+  loss = -.30 - r.update(-.30, -.30, speed, 0.) - gain * .98125
+  assert r.update(-.24, -.24, speed, 0.) == pytest.approx(-.24 - scale * loss - gain * .97)
 
 
-@pytest.mark.parametrize("demand", [-.01, -.06, -.30, -.50])
+@pytest.mark.parametrize("speed,loss,gain", [
+  (.10, .62, .09), (.16, .62, .09), (.35, .605185185, .12), (.55, .457037037, .17),
+  (.70, .333043478, .10), (.95, .211, .02), (1.25, .188125, 0.), (2.05, .09, 0.),
+])
+@pytest.mark.parametrize("demand,factor", [(.40, 1.), (.50, .89), (.60, .78), (.95, .39), (1.50, 0.), (2., 0.)])
+def test_brake_surface(speed, loss, gain, demand, factor):
+  command = Response().update(-demand, -demand, speed, 0.)
+  assert command == pytest.approx(-demand - loss - gain * factor)
+
+
+@pytest.mark.parametrize("demand,factor", [(.10, 0.), (.135, .21), (.17, .42), (.24, .97)])
+def test_gentle_surface_demand(demand, factor):
+  # At .95 m/s the low-speed taper restoration is inactive.
+  command = Response().update(-demand, -demand, .95, 0.)
+  assert command == pytest.approx(-demand - .211 * demand / .30 - .02 * factor)
+
+
+@pytest.mark.parametrize("demand", [-.01, -.06, -1.50, -2.])
 def test_near_coast_and_stronger_demand_unchanged(demand):
   r = Response()
   assert r.update(demand, demand, .33, 0.) == pytest.approx(demand - min(1., -demand / .30) * .62)
@@ -43,7 +67,12 @@ def test_gentle_braking_is_bounded_and_monotone(bias):
       r = Response()
       r.bias = bias
       correction = request - r.update(request, request, speed, 0.)
-      assert last - 1e-9 <= correction <= full + 1e-9
+      if speed == .83 and bias == -.25:
+        # Bias exceeds the .22 base loss here. Correction peaks at .24 demand,
+        # but each extra .001 of demand must still deepen braking by >= .0009.
+        assert last - .0001 - 1e-9 <= correction <= .032648 + 1e-9
+      else:
+        assert last - 1e-9 <= correction <= full + 1e-9
       assert correction - last < .01
       last = correction
 
@@ -51,8 +80,9 @@ def test_gentle_braking_is_bounded_and_monotone(bias):
 @pytest.mark.parametrize("observed,limit", [(0., .30), (-1.5, -.25)])
 def test_delayed_feedback_and_reset(observed, limit):
   r = Response()
-  for _ in range(19):
-    assert r.update(-.5, -.5, .60, observed) == pytest.approx(-.92)
+  for _ in range(25):
+    assert r.update(-.5, -.5, .60, observed) == pytest.approx(-.92 - GAIN_060 * .89)
+    assert r.bias == 0.
   r.update(-.2, -.2, .60, observed)
   assert r.bias == pytest.approx(.02 * .7 * (observed + .5))
   for _ in range(200):
@@ -62,8 +92,19 @@ def test_delayed_feedback_and_reset(observed, limit):
   assert not r.history and r.bias == 0.
 
 
+def test_feedback_tracks_the_request_from_25_sends_ago():
+  r = Response()
+  r.update(-.6, -.7, .60, 0.)
+  for _ in range(24):
+    r.update(-.2, -.3, .60, 0.)
+  r.update(-.1, -.2, .60, -.6)
+  assert r.bias == 0.
+  r.update(-.1, -.2, .60, -.6)
+  assert r.bias == pytest.approx(.014 * (-.6 + .2))
+
+
 @pytest.mark.parametrize("event", ["brakePressed", "gasPressed", "standstill", "offset", "authority", "speed", "source", "canValid"])
-@pytest.mark.parametrize("demand,expected", [(-.5, -.92), (-.24, -.24 - .42 * (.8 + .15 * .23 / .38))])
+@pytest.mark.parametrize("demand,expected", [(-.5, -.92 - GAIN_060 * .89), (-.24, -.24 - .42 * (.8 + .15 * .23 / .38) - GAIN_060 * .97)])
 def test_response_clears_between_acc_sends(tmp_path, monkeypatch, event, demand, expected):
   monkeypatch.setenv("PARAMS_ROOT", str(tmp_path))
   cp, sp = startup([eps()], alpha=True, InsightGasOffsetDriveEnabled=event != "offset")
@@ -79,7 +120,7 @@ def test_response_clears_between_acc_sends(tmp_path, monkeypatch, event, demand,
   state.vEgo = state.vEgoRaw = .60
   ci.CS.lowspeed_source = .60 * 3.6
   assert ctrl.insight_gas_offset == (event != "offset")
-  for i in range(41):
+  for i in range(53):
     applied, frames = ci.apply(cc.as_reader(), structs.CarControlSP(), (i + 1) * 10_000_000)
     if i == 0 and event != "offset":
       assert applied.accel == pytest.approx(expected)
@@ -98,7 +139,7 @@ def test_response_clears_between_acc_sends(tmp_path, monkeypatch, event, demand,
     ci.CS.lowspeed_source = 0.
   else:
     setattr(state, event, event != "canValid")
-  ci.apply(cc.as_reader(), structs.CarControlSP(), 420_000_000)
+  ci.apply(cc.as_reader(), structs.CarControlSP(), 540_000_000)
   assert not ctrl.response_active and not ctrl.response.history and ctrl.response.bias == 0.
 
 

@@ -13,6 +13,7 @@ from opendbc.car.common.pid import PIDController
 from opendbc.car.carlog import carlog
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.insight_adaptive import AdaptiveBrake
+from opendbc.car.honda.insight_handoff import BrakeHandoff
 from opendbc.car.honda.insight_response import Response
 from opendbc.car.honda.insight_stop import MAX_SPEED, StopResponse
 from opendbc.car.honda.angle_profiles import angle_profile
@@ -358,6 +359,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       self.response = Response()
       self.insight_stop_intent = None
       self.stop_response = StopResponse()
+      self.brake_handoff = BrakeHandoff()
       self.insight_adaptive = AdaptiveBrake()
       self.insight_creep_target = 0.
       self.insight_braking = False  # Insight brake request hysteresis state
@@ -457,7 +459,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     elif self.frame % 2 == 0:
       self.override_reduction = min(2., max(0., self.override_reduction + state.aEgo * (2 * DT_CTRL)))
 
-  def _insight_acc(self, CC, CS, accel, can_sends, active):
+  def _insight_acc(self, CC, CS, accel, can_sends, active, intent=None):
     actuators = CC.actuators
     hud_control = CC.hudControl
     hill_brake = math.sin(self.pitch) * ACCELERATION_DUE_TO_GRAVITY
@@ -472,15 +474,21 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
                                                       0., braking=False))
       return
 
+    returning = (self.brake_handoff.returning and actuators.longControlState == LongCtrlState.stopping
+                 and accel < 0. and self.stop_response.acquire and not self.stop_response.retain)
     if (accel < 1e-3) and math.isfinite(CS.out.aEgo) and (CS.out.vEgo < 3.0) and not (-1e-3 < CS.out.vEgo < 1e-3):
       brake_addon = self.brake_pid.update(error=accel - CS.out.aEgo, speed=CS.out.vEgo)
       targetaccel = min(accel, accel + brake_addon)
     else:
       if self.brake_pid.i < 0.0:
-        self.brake_pid.i = min(0.0, self.brake_pid.i + 0.02) # release 1m/s2 @ 50hz
+        held = self.stopping_counter > 0 and self.insight_braking and self.accel < 0.
+        applied, self.brake_pid.i = self.brake_handoff.release(self.frame, self.brake_pid.i, accel, self.accel, self.insight_braking,
+                                                               held, self.stop_response.retain, hill_brake, wind_brake_ms2 * self.windfactor,
+                                                               self.gasalpha)
       else:
         self.brake_pid.reset()
-      targetaccel = min(accel, accel + self.brake_pid.i)
+        applied = 0.
+      targetaccel = min(accel, accel + applied)
     if self.response_active:
       targetaccel = self.response.update(accel, targetaccel, CS.out.vEgo, CS.out.aEgo)
     requested = targetaccel
@@ -497,6 +505,10 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     self.last_applied_brake = targetaccel
     # The native ramp keeps its own memory across a temporary brake supplement.
     targetaccel = self.stop_response.apply(targetaccel, wind_brake_ms2 * self.windfactor + hill_brake + self.gasalpha, requested)
+    if returning and self.accel < -.60:
+      # Limit release on a canceled departure without changing the native stop ramp.
+      targetaccel = min(targetaccel, self.accel + .08)
+      self.stop_response.previous = min(0., targetaccel)
     targetaccel -= self.insight_adaptive.update(CS.out.vEgo, CS.out.vEgoRaw, self.pitch, targetaccel,
                                                self.response.creep_extra, self.insight_braking, self.accel,
                                                self.last_applied_brake - targetaccel)
@@ -516,10 +528,24 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     stopping = (actuators.longControlState == LongCtrlState.stopping or self.stop_response.retain) and self.accel <= 0.0
     self.stopping_counter = self.stopping_counter + 1 if stopping else 0
 
-    self.insight_braking = update_insight_braking(self.insight_braking, gas_pedal_force, bool(CC.longActive))
+    # Retain signed coasting when it already meets demand. Once braking or
+    # falling short, keep learned propulsion offset out of brake selection.
+    active_decel = (self.response_active and CC.longActive and not stopping and accel < 0.
+                    and intent is not None and intent.slowing)
+    selection_force = gas_pedal_force
+    if active_decel and (self.insight_braking or CS.out.aEgo > intent.plan + .04):
+      selection_force -= self.gasalpha + (.04 if self.insight_braking and targetaccel < -.06 else 0.)
+    self.insight_braking = update_insight_braking(self.insight_braking, selection_force, bool(CC.longActive))
+    if returning and CC.longActive and self.accel < -.001:
+      self.insight_braking = True
     insight_braking = self.insight_braking
     if not propulsion or stopping or insight_braking or gas_pedal_force <= 0.:
       self.gas = 0.
+    # Under the signed offset, values through 128 still represent coasting or negative gas.
+    if active_decel and intent.confirmed and not insight_braking and self.gas > 128.:
+      gas_pedal_force = 0.
+      self.gas = 0.
+      ramp_limited = True
     self.bosch_last_gas = self.gas
     coast_msg = self.insight_coast_log.update(self.frame, CC.longActive, insight_braking, gas_pedal_force, CS.out.vEgo,
                                               governing_set_speed(CS.out.cruiseState.speed, hud_control.setSpeed),
@@ -574,7 +600,20 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
                     and not (state.regenBraking or state.espActive or state.espDisabled or state.accFaulted or state.canTimeout)
                     and len(CC.orientationNED) == 3 and abs(CC.orientationNED[1]) < 0.10 and math.isfinite(state.aEgo)
                     and 0. <= CS.lowspeed_source < MAX_SPEED * 3.6)
-      self.stop_response.observe(now_nanos, self.insight_stop_intent, stop_valid, state.vEgo, state.vEgoRaw, actuators.accel,
+      intent = self.insight_stop_intent
+      held = self.stopping_counter > 0 and self.insight_braking and self.accel < 0.
+      cancel_launch = self.brake_handoff.observe(self.frame, now_nanos, stop_valid, intent, state.vEgo, state.vEgoRaw,
+                                                 actuators.accel, actuators.longControlState == LongCtrlState.pid, held)
+      if cancel_launch and intent is not None:
+        # Both fresh stop votes can precede the carControl transition. Use a
+        # local stopping request for this tick, preserving the incoming message.
+        request = CC.as_builder()
+        request.actuators.longControlState = LongCtrlState.stopping
+        request.actuators.accel = max(-.04, intent.plan, intent.model)
+        CC = request.as_reader()
+        actuators = CC.actuators
+        CS.plan_accel = float(actuators.accel)
+      self.stop_response.observe(now_nanos, intent, stop_valid, state.vEgo, state.vEgoRaw, actuators.accel,
                                  actuators.longControlState == LongCtrlState.stopping, self.insight_braking)
       self.response_active = (
         insight_active and self.insight_gas_offset and self.insight_gas_offset_panda_authority
@@ -585,7 +624,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         and 0. < state.vEgoRaw < 2.65 and 0. < state.vEgo < 2.65 and 0. < CS.lowspeed_source < 2.65 * 3.6)
       moving = self.response_active and actuators.longControlState == LongCtrlState.pid and not self.stop_response.retain
       stopping = self.response_active and self.stop_response.acquire and self.insight_braking
-      self.insight_adaptive.observe(now_nanos, self.insight_stop_intent, moving, actuators.accel, stopping)
+      self.insight_adaptive.observe(now_nanos, intent, moving, actuators.accel, stopping)
       self.insight_stop_intent = None
       if not self.response_active or actuators.accel >= 0.:
         self.response.reset()
@@ -696,7 +735,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         ts = self.frame * DT_CTRL
 
         if self.insight:
-          self._insight_acc(CC, CS, accel, can_sends, insight_active)
+          self._insight_acc(CC, CS, accel, can_sends, insight_active, intent)
         elif self.CP.flags & HondaFlags.BOSCH:
           self.accel = float(np.clip(accel, self.params.BOSCH_ACCEL_MIN, self.params.BOSCH_ACCEL_MAX))
           self.gas = float(np.interp(accel, self.params.BOSCH_GAS_LOOKUP_BP, self.params.BOSCH_GAS_LOOKUP_V))

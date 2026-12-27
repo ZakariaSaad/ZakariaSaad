@@ -28,7 +28,7 @@ def no_lead_decel(sm, controls, now_ns):
 
 class Response:
   def __init__(self):
-    self.history = deque(maxlen=19)
+    self.history = deque(maxlen=25)  # 500 ms of request history at 50 Hz, independent of planner delay
     self.reset()
 
   def reset(self):
@@ -76,6 +76,11 @@ class Response:
     if speed < .83 and .06 < -request < .30:
       low_speed = min(1., (.83 - speed) / .38)
       taper += low_speed * ((-request - .06) / .24) * (1. - taper)
-    extra = taper * max(0., loss + self.bias)
+    # Add a separable speed/demand surface for the shortfall around 1 mph.
+    # Leave near-coast demand, hard braking and the upper blend unchanged.
+    speed_loss = float(np.interp(speed, [.16, .35, .55, .70, .95, 1.25], [.09, .12, .17, .10, .02, 0.]))
+    demand = float(np.interp(-request, [0., .10, .17, .24, .40, .60, .95, 1.50], [0., 0., .42, .97, 1., .78, .39, 0.]))
+    correction = loss * taper + speed_loss * demand
+    extra = max(0., correction + taper * self.bias)
     weight = min(1., (2.65 - speed) / .60)
     return native + weight * (request - extra - native)

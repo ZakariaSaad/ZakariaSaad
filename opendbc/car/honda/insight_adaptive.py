@@ -33,7 +33,7 @@ class AdaptiveBrake:
       carry = max(self.carry, self.trim - self.feed) if stopping and intent.confirmed and intent.slowing else 0.
       self.reset()
       if carry > 0.:
-        self.carry = carry
+        self.carry = min(.30, carry)
         self.last_ns = now_ns
       return
 
@@ -58,7 +58,7 @@ class AdaptiveBrake:
     # Keep #27 and both moving corrections inside one budget. Leave the
     # native stopping ramp and the hold controller in charge at rest.
     fade = min(1., (2.65 - max(v, raw)) / .60, max(0., (min(v, raw) - .05) / .20))
-    budget = max(0., min(.30 - creep, 3.5 + command, .30 * fade))
+    budget = max(0., min(.50 - creep, 3.5 + command, .50 * fade))
     desired = 0.
     # Historical brake loss is relative to a fixed curve. It is not necessarily
     # a remaining error after PID and the native low-speed correction. Only

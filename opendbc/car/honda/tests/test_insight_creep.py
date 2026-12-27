@@ -54,7 +54,7 @@ def test_creep_steps_and_cap():
     expected = min(.30, .05 * (i // 20))
     assert ramp.creep_extra == pytest.approx(expected)
     if i % 2 == 0:
-      # The cap is relative to the physical target, before PR #26 compensation.
+      # The cap is relative to the physical target, before the brake map.
       mapped = Response().update(-.2 - expected, -.2, .38, -.2)
       assert ramp.update(-.2, -.2, .38, -.2) == pytest.approx(mapped)
       assert ramp.history[-1] == -.2 and ramp.bias == 0.
@@ -63,6 +63,17 @@ def test_creep_steps_and_cap():
   assert ramp.update(-.65, -.65, .38, -.2) == pytest.approx(Response().update(-.65, -.65, .38, -.2))
   ramp.reset()
   assert ramp.creep_extra == 0.
+
+
+def test_creep_changes_surface_demand_but_not_feedback_target():
+  r = Response()
+  for i in range(121):
+    r.observe_creep(-.10, 1_000_000_000 + i * 10_000_000)
+    if i % 2 == 0:
+      command = r.update(-.10, -.10, .35, -.10)
+  # Six steps move demand to .40, the peak of the surface at this speed.
+  assert command == pytest.approx(-.40 - .605185185 - .12)
+  assert r.bias == 0. and list(r.history) == [-.10] * 25
 
 
 @pytest.mark.parametrize('gap', [-10_000_000, 0, 50_000_001, 1_000_000_000])
