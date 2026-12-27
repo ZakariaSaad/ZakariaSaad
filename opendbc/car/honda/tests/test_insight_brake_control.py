@@ -125,6 +125,17 @@ def test_stop_vote_suppresses_only_positive_signed_gas(insight, stop, limited):
     assert gas > 0
 
 
+@pytest.mark.parametrize("gas,expected", [(127.49, -1), (128.49, 0), (128.50, -30000)])
+def test_stop_vote_uses_rounded_signed_word(insight, gas, expected):
+  _, ctrl, state, send = insight
+  state.aEgo = -.12
+  ctrl.bosch_last_gas = gas - 60.  # Place the ramp limit at the packing boundary.
+  data = send(classify_motion(-.1, -.1, True, True, .5), -.1)
+  assert not ctrl.insight_braking
+  assert int.from_bytes(data[:2], 'big', signed=True) == expected
+  assert ctrl.bosch_last_gas == (0. if expected == -30000 else gas)
+
+
 def test_canceled_launch_with_older_positive_control_packet(insight):
   ci, ctrl, state, send = insight
   state.standstill = True

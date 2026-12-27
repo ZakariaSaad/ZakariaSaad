@@ -541,8 +541,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
     insight_braking = self.insight_braking
     if not propulsion or stopping or insight_braking or gas_pedal_force <= 0.:
       self.gas = 0.
-    # Under the signed offset, values through 128 still represent coasting or negative gas.
-    if active_decel and intent.confirmed and not insight_braking and self.gas > 128.:
+    # Match CAN packing: the first positive signed word rounds up at 128.5.
+    if active_decel and intent.confirmed and not insight_braking and self.gas >= 128.5:
       gas_pedal_force = 0.
       self.gas = 0.
       ramp_limited = True
