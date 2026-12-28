@@ -25,7 +25,7 @@ DESCRIPTIONS = {
   "DisengageOnAccelerator": tr_noop("When enabled, pressing the accelerator pedal will disengage sunnypilot."),
   "LongitudinalPersonality": tr_noop(
     "Standard is recommended. Aggressive follows closer, with firmer gas and braking. " +
-    "Relaxed follows at the same distance as Standard, with gentler acceleration. " +
+    "Relaxed uses the same time gap as Aggressive, with gentler acceleration. " +
     "On supported cars, you can cycle through these personalities with your steering wheel distance button."
   ),
   "IsLdwEnabled": tr_noop(

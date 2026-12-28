@@ -3,7 +3,7 @@ import numpy as np
 import pytest
 
 from openpilot.cereal import log
-from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, STOP_DISTANCE, T_IDXS
+from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, STOP_DISTANCE, T_IDXS, get_jerk_factor
 from openpilot.selfdrive.modeld.constants import ModelConstants
 
 
@@ -59,10 +59,12 @@ def test_hard_braking_blends_only_towards_the_closer_obstacle(required_decel, ra
   np.testing.assert_allclose(mpc.process_lead(predicted, lead), (1. - radar_weight) * fused + radar_weight * radar)
 
 
-@pytest.mark.parametrize("personality,expected", [("aggressive", 1.25), ("standard", 1.45), ("relaxed", 1.75)])
-def test_following_time(personality, expected):
+@pytest.mark.parametrize("name,expected,jerk_factor", [("aggressive", 1.25, .5), ("standard", 1.45, 1.), ("relaxed", 1.25, 1.)])
+def test_following_time(name, expected, jerk_factor):
+  personality = getattr(log.LongitudinalPersonality, name)
+  assert get_jerk_factor(personality) == jerk_factor
   for insight in (False, True):
     mpc = LongitudinalMpc(insight=insight)
-    mpc.update(None, log.RadarState(), personality=getattr(log.LongitudinalPersonality, personality))
+    mpc.update(None, log.RadarState(leadOne=radar_lead()), personality=personality)
     assert mpc.solution_status == 0
-    np.testing.assert_array_equal(mpc.params[:, 4], expected if insight else min(expected, 1.45))
+    np.testing.assert_array_equal(mpc.params[:, 4], expected)

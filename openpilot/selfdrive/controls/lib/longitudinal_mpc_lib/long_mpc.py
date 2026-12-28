@@ -74,14 +74,12 @@ def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
 
 
 def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard, *, insight=False):
-  if insight and personality == log.LongitudinalPersonality.relaxed:
-    return 1.75
-  if personality in (log.LongitudinalPersonality.relaxed, log.LongitudinalPersonality.standard):
-    return 1.45
-  elif personality==log.LongitudinalPersonality.aggressive:
+  if personality in (log.LongitudinalPersonality.relaxed, log.LongitudinalPersonality.aggressive):
     return 1.25
-  else:
-    raise NotImplementedError("Longitudinal personality not supported")
+  if personality == log.LongitudinalPersonality.standard:
+    return 1.45
+  raise NotImplementedError("Longitudinal personality not supported")
+
 
 def get_stopped_equivalence_factor(v_lead, brake=COMFORT_BRAKE):
   return (v_lead**2) / (2 * brake)

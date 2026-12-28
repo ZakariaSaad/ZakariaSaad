@@ -237,7 +237,7 @@ def test_historical_personality_maps_to_relaxed():
   sm["selfdriveState"].personality = 3
   control.update(sm)
   assert control.model_accel_boost == 0.
-  np.testing.assert_array_equal(control.mpc.params[:, 4], 1.75)
+  np.testing.assert_array_equal(control.mpc.params[:, 4], 1.25)
 
 
 def test_second_lead_still_limits_accel_without_changing_insight_hud():
