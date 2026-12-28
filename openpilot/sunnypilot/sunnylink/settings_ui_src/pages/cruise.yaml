@@ -19,7 +19,7 @@ sections:
     widget: multiple_button
     title: Driving Personality
     description: Standard is recommended. Aggressive follows closer, with firmer gas and braking. Relaxed uses the same
-      time gap as Aggressive, with gentler acceleration. On supported cars, you can cycle through these personalities
+      time gap as Standard, with gentler acceleration. On supported cars, you can cycle through these personalities
       with your steering wheel distance button.
     options:
     - value: 0

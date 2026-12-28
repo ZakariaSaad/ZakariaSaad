@@ -59,7 +59,7 @@ def test_hard_braking_blends_only_towards_the_closer_obstacle(required_decel, ra
   np.testing.assert_allclose(mpc.process_lead(predicted, lead), (1. - radar_weight) * fused + radar_weight * radar)
 
 
-@pytest.mark.parametrize("name,expected,jerk_factor", [("aggressive", 1.25, .5), ("standard", 1.45, 1.), ("relaxed", 1.25, 1.)])
+@pytest.mark.parametrize("name,expected,jerk_factor", [("aggressive", 1.25, .5), ("standard", 1.45, 1.), ("relaxed", 1.45, 1.)])
 def test_following_time(name, expected, jerk_factor):
   personality = getattr(log.LongitudinalPersonality, name)
   assert get_jerk_factor(personality) == jerk_factor
@@ -68,3 +68,36 @@ def test_following_time(name, expected, jerk_factor):
     mpc.update(None, log.RadarState(leadOne=radar_lead()), personality=personality)
     assert mpc.solution_status == 0
     np.testing.assert_array_equal(mpc.params[:, 4], expected)
+
+
+@pytest.mark.parametrize("slot", ["leadOne", "leadTwo"])
+@pytest.mark.parametrize("insight,lead_accel,changed", [(False, -5., False), (True, -3.5, False), (True, -5., True)])
+def test_relaxed_hard_braking_scope(slot, insight, lead_accel, changed):
+  mpc = LongitudinalMpc(insight=insight)
+  mpc.set_cur_state(30., 0.)
+  lead = radar_lead(distance=80., speed=25.)
+  lead.aLeadK = lead_accel
+  lead.aLeadTau = .25
+  radar = log.RadarState(**{slot: lead})
+  optimistic = [2.] * len(ModelConstants.LEAD_T_IDXS)
+  md = model(optimistic, optimistic)
+
+  def obstacle(personality):
+    mpc.update(md, radar, personality=personality)
+    assert mpc.solution_status == 0
+    return mpc.params[:, 2].copy()
+
+  standard = obstacle(log.LongitudinalPersonality.standard)
+  relaxed = obstacle(log.LongitudinalPersonality.relaxed)
+  np.testing.assert_array_equal(obstacle(log.LongitudinalPersonality.aggressive), standard)
+  if changed:
+    assert np.all(relaxed <= standard + 1e-9)
+    assert np.any(relaxed < standard - .01)
+  else:
+    np.testing.assert_array_equal(relaxed, standard)
+
+  # Losing the model match must immediately restore the radar-only path.
+  getattr(radar, slot).modelProb = .5
+  low_confidence = obstacle(log.LongitudinalPersonality.relaxed)
+  mpc.update(None, radar, personality=log.LongitudinalPersonality.relaxed)
+  np.testing.assert_array_equal(mpc.params[:, 2], low_confidence)

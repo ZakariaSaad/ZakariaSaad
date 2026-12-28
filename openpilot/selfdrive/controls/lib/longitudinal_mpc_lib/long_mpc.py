@@ -74,9 +74,9 @@ def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
 
 
 def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard, *, insight=False):
-  if personality in (log.LongitudinalPersonality.relaxed, log.LongitudinalPersonality.aggressive):
+  if personality == log.LongitudinalPersonality.aggressive:
     return 1.25
-  if personality == log.LongitudinalPersonality.standard:
+  if personality in (log.LongitudinalPersonality.relaxed, log.LongitudinalPersonality.standard):
     return 1.45
   raise NotImplementedError("Longitudinal personality not supported")
 
@@ -286,7 +286,7 @@ class LongitudinalMpc:
     x_lead_traj = x_lead + np.cumsum(T_DIFFS * v_lead_traj)
     return np.column_stack((x_lead_traj, v_lead_traj))
 
-  def process_lead(self, model_lead, radar_lead):
+  def process_lead(self, model_lead, radar_lead, *, relaxed=False):
     v_ego = self.x0[1]
     if radar_lead is not None and radar_lead.present:
       x_lead = radar_lead.dRel
@@ -326,9 +326,16 @@ class LongitudinalMpc:
       # smoothly fall back to the more pessimistic radar trajectory when radar requires hard braking
       if self.insight:
         # Account for the closest point along the entire projected radar trajectory.
-        x_obs_radar = radar_xv[:, 0] + get_stopped_equivalence_factor(radar_xv[:, 1], brake=-ACCEL_MIN)
+        # A lead braking harder than the Insight can command may stop sooner.
+        lead_brake = max(-ACCEL_MIN, -a_lead) if relaxed else -ACCEL_MIN
+        x_obs_radar = radar_xv[:, 0] + get_stopped_equivalence_factor(radar_xv[:, 1], brake=lead_brake)
         a_req = v_ego**2 / (2. * max(np.min(x_obs_radar) - STOP_DISTANCE, 0.5))
         w = np.interp(a_req, LEAD_FALLBACK_RANGE, [0.0, 1.0])
+        if lead_brake > -ACCEL_MIN:
+          # Move toward the closer prediction sooner, using the existing blend width.
+          excess_decel = lead_brake - (-ACCEL_MIN)
+          span = LEAD_FALLBACK_RANGE[1] - LEAD_FALLBACK_RANGE[0]
+          w = min(1.0, w * (1.0 + excess_decel / span))
         if not w > 0.0:
           return lead_xv
       else:
@@ -350,8 +357,9 @@ class LongitudinalMpc:
     model_leads = modelV2.leadsV3 if modelV2 is not None else (None, None)
     if self.insight and len(model_leads) < 2:
       model_leads = (*model_leads, None, None)
-    lead_xv_0 = self.process_lead(model_leads[0], radarstate.leadOne)
-    lead_xv_1 = self.process_lead(model_leads[1], radarstate.leadTwo)
+    relaxed = personality == log.LongitudinalPersonality.relaxed
+    lead_xv_0 = self.process_lead(model_leads[0], radarstate.leadOne, relaxed=relaxed)
+    lead_xv_1 = self.process_lead(model_leads[1], radarstate.leadTwo, relaxed=relaxed)
 
     # To estimate a safe distance from a moving lead, we calculate how much stopping
     # distance that lead needs as a minimum. We can add that to the current distance
