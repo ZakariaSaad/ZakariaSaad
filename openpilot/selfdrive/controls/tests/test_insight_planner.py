@@ -17,7 +17,9 @@ from openpilot.common.params import Params
 from openpilot.selfdrive.controls.lib import longitudinal_planner
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner, LongitudinalPlanSource
+from openpilot.selfdrive.controls.radard import KalmanParams, Track
 from openpilot.selfdrive.modeld.constants import ModelConstants
+from openpilot.selfdrive.test.longitudinal_maneuvers.maneuver import Maneuver
 
 
 class Messages(dict):
@@ -237,7 +239,7 @@ def test_historical_personality_maps_to_relaxed():
   sm["selfdriveState"].personality = 3
   control.update(sm)
   assert control.model_accel_boost == 0.
-  np.testing.assert_array_equal(control.mpc.params[:, 4], 1.75)
+  np.testing.assert_array_equal(control.mpc.params[:, 4], 1.45)
 
 
 def test_second_lead_still_limits_accel_without_changing_insight_hud():
@@ -256,3 +258,22 @@ def test_second_lead_still_limits_accel_without_changing_insight_hud():
   assert result.longitudinalPlanSource == LongitudinalPlanSource.lead1
   assert result.aTarget < 0.
   assert not result.hasLead
+
+
+@pytest.mark.parametrize("live_gas", [False, True])
+def test_relaxed_insight_hard_braking_with_optimistic_model(live_gas):
+  # The general maneuver suite uses a Civic. Exercise the same 30 m/s emergency
+  # stop with the Insight planner and an incorrect +2 m/s² lead prediction.
+  m = Maneuver("Insight hard braking", duration=31., initial_speed=30., initial_distance_lead=80.,
+               lead_relevancy=True, speed_lead_values=[30., 30., 0.], breakpoints=[0., 15., 21.],
+               model_speed_lead_values=[30., 30., 30. + 2. * 31.], model_breakpoints=[0., 15., 46.],
+               cruise_values=[30., 30., 30.], personality=log.LongitudinalPersonality.relaxed)
+  m.planner = planner(speed=30., live_gas=live_gas)
+  m.track = Track(0, 30., KalmanParams(DT_MDL))
+  for i in range(len(m.t) - 1):
+    m._step(i)
+    assert m.planner.mpc.solution_status == 0
+    assert ACCEL_MIN <= m.planner.output_a_target <= ACCEL_MAX
+    assert m.planner.model_accel_boost == 0.
+  assert np.min(m.x_lead[:len(m.t)] - m.x_ego) >= .4
+  assert m.v_ego[-1] == 0.
