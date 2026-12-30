@@ -15,6 +15,7 @@ from opendbc.car.honda import hondacan
 from opendbc.car.honda.insight_adaptive import AdaptiveBrake
 from opendbc.car.honda.insight_handoff import BrakeHandoff
 from opendbc.car.honda.insight_hold import HoldTransition
+from opendbc.car.honda.insight_motion import MotionQuality
 from opendbc.car.honda.insight_response import Response
 from opendbc.car.honda.insight_stop import MAX_SPEED, StopResponse
 from opendbc.car.honda.angle_profiles import angle_profile
@@ -361,6 +362,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       self.insight_stop_intent = None
       self.stop_response = StopResponse()
       self.insight_hold = HoldTransition()
+      self.insight_motion = MotionQuality()
+      self.insight_motion_log_frame = -100
+      self.insight_motion_alert = False
       self.brake_handoff = BrakeHandoff()
       self.insight_adaptive = AdaptiveBrake()
       self.insight_creep_target = 0.
@@ -630,6 +634,19 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       moving = self.response_active and actuators.longControlState == LongCtrlState.pid and not self.stop_response.retain
       stopping = self.response_active and self.stop_response.acquire and self.insight_braking
       self.insight_adaptive.observe(now_nanos, intent, moving, actuators.accel, stopping)
+      # Observation only. A transmission-speed rebound can look like brake
+      # shortfall, but ignoring that observation can mask genuine rolling.
+      eligible = self.response_active and self.insight_braking and intent is not None and intent.slowing and actuators.accel < 0.
+      if not eligible:
+        self.insight_motion.reset()
+        self.insight_motion_alert = False
+      elif self.frame % 2 == 0:
+        alert = self.insight_motion.update(now_nanos, state.vEgoRaw, getattr(CS, "insight_motion_sample", None), True)
+        if alert and not self.insight_motion_alert and self.frame - self.insight_motion_log_frame >= 100:
+          self.insight_motion_log_frame = self.frame
+          carlog.info("insightMotionShadow assisted=%d raw=%.3f filtered=%.3f trim=%.4f",
+                      self.insight_motion.assisted, state.vEgoRaw, state.vEgo, self.insight_adaptive.trim)
+        self.insight_motion_alert = alert
       self.insight_stop_intent = None
       if not self.response_active or actuators.accel >= 0.:
         self.response.reset()

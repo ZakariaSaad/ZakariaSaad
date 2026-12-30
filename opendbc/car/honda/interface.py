@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 import numpy as np
-from opendbc.car import get_safety_config, structs, uds
+from opendbc.car import Bus, get_safety_config, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.honda.hondacan import CanBus
+from opendbc.car.honda.insight_motion import MotionSignal
 from opendbc.car.honda.values import (CarControllerParams, HondaFlags, CAR, HondaSafetyFlags, HONDA_BOSCH, HONDA_BOSCH_CANFD,
-                                      HONDA_BOSCH_RADARLESS, has_insight_atm_marker, insight_atm_image)
+                                      HONDA_BOSCH_RADARLESS, has_insight_atm_marker, insight_atm_image, insight_gas_offset_enabled)
 from opendbc.car.honda.carcontroller import CarController
 from opendbc.car.honda.carstate import CarState
 from opendbc.car.honda.radar_interface import RadarInterface
@@ -22,6 +23,18 @@ class CarInterface(CarInterfaceBase):
   RadarInterface = RadarInterface
 
   DRIVABLE_GEARS = (structs.CarState.GearShifter.sport,)
+
+  def __init__(self, CP: structs.CarParams, CP_SP: structs.CarParamsSP):
+    super().__init__(CP, CP_SP)
+    self.motion_signal = None
+    if CP.carFingerprint == CAR.HONDA_INSIGHT and insight_gas_offset_enabled(CP):
+      pt = self.can_parsers[Bus.pt]
+      self.motion_signal = MotionSignal(pt.dbc_name, pt.bus)
+
+  def update(self, can_packets):
+    if self.motion_signal is not None:
+      self.CS.insight_motion_sample = self.motion_signal.update(can_packets)
+    return super().update(can_packets)
 
   @staticmethod
   def get_pid_accel_limits(CP, CP_SP, current_speed, cruise_speed):
