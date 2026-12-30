@@ -58,7 +58,7 @@ class BrakeEasing:
     # Do not cancel the learner's response to a recent shortfall. Use the
     # previous send's trim, before updating it with the current command.
     margin = _unit((.08 - adaptive) / .06)
-    desired = .18 * margin * easing * demand * _unit((excess - .015) / .14)
+    desired = .10 * margin * easing * demand * _unit((excess - .015) / .14)
     self.trim += max(-.020, min(.018, (desired - self.trim) / 3.))
 
     # Remove only supplemental brake effort. Leave room for the latch even
