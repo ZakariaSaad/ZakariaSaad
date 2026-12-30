@@ -13,6 +13,7 @@ from opendbc.car.common.pid import PIDController
 from opendbc.car.carlog import carlog
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.insight_adaptive import AdaptiveBrake
+from opendbc.car.honda.insight_easing import BrakeEasing
 from opendbc.car.honda.insight_handoff import BrakeHandoff
 from opendbc.car.honda.insight_hold import HoldTransition
 from opendbc.car.honda.insight_motion import MotionQuality
@@ -367,6 +368,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       self.insight_motion_alert = False
       self.brake_handoff = BrakeHandoff()
       self.insight_adaptive = AdaptiveBrake()
+      self.insight_easing = BrakeEasing()
       self.insight_creep_target = 0.
       self.insight_braking = False  # Insight brake request hysteresis state
       self.insight_coast_log = InsightCoastLog()  # logged only
@@ -498,6 +500,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       targetaccel = min(accel, accel + applied)
     if self.response_active:
       targetaccel = self.response.update(accel, targetaccel, CS.out.vEgo, CS.out.aEgo)
+      targetaccel = self.insight_easing.apply(CS.out.vEgo, CS.out.vEgoRaw, targetaccel,
+                                              wind_brake_ms2 * self.windfactor + hill_brake, self.insight_adaptive.trim)
     requested = targetaccel
     if actuators.longControlState == LongCtrlState.stopping:  # simulate the old stoppingDecelRate of 0.1 m/s^2/s @ 50hz
       # Ramp from zero on a renewed stop, never from the previous positive launch demand.
@@ -633,6 +637,7 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
         and 0. < state.vEgoRaw < 2.65 and 0. < state.vEgo < 2.65 and 0. < CS.lowspeed_source < 2.65 * 3.6)
       moving = self.response_active and actuators.longControlState == LongCtrlState.pid and not self.stop_response.retain
       stopping = self.response_active and self.stop_response.acquire and self.insight_braking
+      self.insight_easing.observe(now_nanos, moving and self.insight_braking, intent, actuators.accel)
       self.insight_adaptive.observe(now_nanos, intent, moving, actuators.accel, stopping)
       # Observation only. A transmission-speed rebound can look like brake
       # shortfall, but ignoring that observation can mask genuine rolling.
