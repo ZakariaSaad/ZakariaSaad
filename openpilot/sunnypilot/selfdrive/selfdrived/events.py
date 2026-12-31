@@ -256,4 +256,23 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       AlertStatus.normal, AlertSize.small,
       Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 2.),
   },
+
+  # Jetlink's big model is loaded and waits for a moment with nothing in control
+  EventNameSP.bigModelAvailable: {
+    ET.PERMANENT: Alert(
+      "Big Model Ready",
+      "Re-engage to switch",
+      AlertStatus.normal, AlertSize.mid,
+      Priority.LOW, VisualAlert.none, AudibleAlert.prompt, .2),
+  },
+
+  # Jetlink dropped or lagged while engaged: the small model drives on from a reset history, nothing disengages
+  EventNameSP.bigModelLinkLost: {
+    # The tracker limits this to five seconds, including when MADS is paused.
+    ET.PERMANENT: Alert(
+      "TAKE CONTROL",
+      "Big Model Lost, Using Small Model",
+      AlertStatus.userPrompt, AlertSize.mid,
+      Priority.MID, VisualAlert.steerRequired, AudibleAlert.warningSoft, .2),
+  },
 }

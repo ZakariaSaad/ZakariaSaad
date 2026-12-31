@@ -11,6 +11,8 @@ blacklist = [
   ".git/",
   ".venv/",
   ".github/workflows/",
+  # Ship the comma runtime and license, without host apps, installers or fixtures.
+  r"^jetlink_repo/(?!jetlink/|LICENSE$|pyproject\.toml$|README\.md$)",
 
   "matlab.*.md",
 

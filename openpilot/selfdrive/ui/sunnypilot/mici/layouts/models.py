@@ -10,11 +10,12 @@ import raylib_nb as rl
 
 from openpilot.cereal import custom
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigConfirmationDialog, BigDialog
+from openpilot.sunnypilot import jetlink_adapter
 from openpilot.sunnypilot.models.helpers import get_selected_bundle
 from openpilot.sunnypilot.models.selection import selection_status
-from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigParamControl
+from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigMultiToggle, BigParamControl, BigToggle
 from openpilot.selfdrive.ui.sunnypilot.model_selection import ModelSelectionRequest
-from openpilot.selfdrive.ui.ui_state import ui_state, device
+from openpilot.selfdrive.ui.ui_state import ChestnutState, ui_state, device
 from openpilot.selfdrive.ui.sunnypilot.model_info import (active_source, big_model_state, bundles_for_source, carrying_model,
                                                            default_model_name, model_cache_size_mb, model_info, queued_name,
                                                            refresh_in_progress, refresh_model_list)
@@ -91,6 +92,76 @@ class CurrentModelInfo(Widget):
     self.info_text.set_position(self._rect.x + 20, self._rect.y + 161 - 25)
     self.info_text.render()
 
+
+def _jetlink_editable() -> bool:
+  # The UI's started bit also depends on Panda ignition. Confirm deviceState
+  # and the manager's transition independently, including at touch release.
+  sm = ui_state.sm
+  return (ui_state.is_offroad() and sm.seen["deviceState"] and sm.alive["deviceState"] and sm.valid["deviceState"] and
+          not sm["deviceState"].started and ui_state.params.get_bool("IsOffroad"))
+
+
+def _jetlink_status() -> tuple[str, str]:
+  link = ui_state.jetlink
+  if ui_state.chestnut_present:
+    return tr("standby"), tr("Chestnut takes priority")
+  if link is None or link.reason:
+    return tr("unavailable"), str(link.reason) if link else tr("check Jetlink installation")
+  if not link.enabled:
+    return tr("standby"), tr("waiting for Jetlink")
+  if ui_state.started and ui_state.chestnut_state == ChestnutState.ACTIVE:
+    return tr("active"), link.running_checkpoint or link.active_model or link.transport
+  if ui_state.jetlink_state == "ready" and (link.present or not link.holds_port):
+    return tr("ready"), tr("waiting for disengagement")
+
+  progress = link.progress or {}
+  detail = str(progress.get("msg") or "")
+  if link.phase == "failed" or ui_state.chestnut_state == ChestnutState.FAILED:
+    return tr("failed"), detail or tr("check host")
+  if (fetch := link.fetch) and fetch.get("state") in ("downloading", "verifying", "retrying", "offline", "failed"):
+    got, total = fetch.get("got"), fetch.get("total")
+    if isinstance(got, int) and isinstance(total, int) and total > 0:
+      detail = f"{got >> 20} / {total >> 20} MB"
+    return str(fetch["state"]), detail or str(fetch.get("name") or "")
+  if link.holds_port and not link.present:
+    return tr("disconnected"), tr("waiting for host")
+  if ui_state.started and (ui_state.jetlink_state in ("running", "retrying") or link.phase in ("active", "reconnecting")):
+    return tr("reconnecting"), tr("waiting for model")
+  if ui_state.chestnut_state == ChestnutState.READY:
+    return tr("ready"), link.active_model or link.transport
+  if ui_state.chestnut_state == ChestnutState.UNCOMPILED:
+    return tr("not ready"), tr("check host model")
+  return tr("loading"), detail or str(progress.get("stage") or tr("preparing model"))
+
+
+class JetlinkToggle(BigMultiToggle):
+  def __init__(self):
+    self._modes = [tr("off"), "USB", "iPhone"]
+    super().__init__(tr("jetlink"), self._modes, select_callback=self._select,
+                     description=tr("Choose the big model on the host. Use USB for a computer or Android, iPhone for iOS. " +
+                                    "Power the comma separately. Both modes disable ADB. USB may download 0.8 to 1.8 GB over cellular. " +
+                                    "The small model runs until the host is ready and if the link fails. Change only while parked."))
+    self.set_enabled(_jetlink_editable)
+    self.refresh()
+
+  def refresh(self):
+    mode = ui_state.params.get("JetlinkLink")
+    # Wi-Fi is an SSH-only test mode. Show it if already set and allow only turning it off.
+    self._options = [tr("Wi-Fi test"), self._modes[0]] if mode == 3 else self._modes
+    value = self._options[mode if mode in (1, 2) else 0]
+    if self.value != value:
+      self.set_value(value)
+
+  def _select(self, value):
+    if value in self._modes and _jetlink_editable():
+      mode = self._modes.index(value)
+      params = ui_state.params
+      if mode and params.get_bool("AdbEnabled") and not ui_state.chestnut_present and jetlink_adapter.hooks().status() is not None:
+        params.put_bool("AdbEnabled", False, block=True)
+      params.put("JetlinkLink", mode, block=True)
+    self.refresh()
+
+
 class ModelsLayoutMici(NavScroller):
   def __init__(self):
     super().__init__()
@@ -121,9 +192,24 @@ class ModelsLayoutMici(NavScroller):
                                            description=tr("Adds a gentle nudge toward lane center on top of the model's own steering, stronger when " +
                                                           "lane lines are clear. Yields around obstacles. Not available with the Default model."))
 
-    self.main_items = [self.current_model_info, self.select_model_btn,
-                       self.cancel_download_btn, self.refresh_btn, self.clear_cache_btn, self.blendful_toggle]
+    self.jetlink_toggle = JetlinkToggle()
+    self.charge_toggle = BigToggle(tr("charge iPhone"), toggle_callback=self._set_charge,
+                                   description=tr("Charge the connected iPhone or iPad from the comma. This increases power use."))
+    self.charge_toggle.set_enabled(_jetlink_editable)
+    self.charge_toggle.set_visible(lambda: ui_state.params.get("JetlinkLink") == 2)
+    # Keep host progress independent of local bundle downloads and selection.
+    self.jetlink_info = CurrentModelInfo()
+    self.jetlink_info.current_model_header.set_text(tr("jetlink"))
+    self.jetlink_info.set_visible(lambda: ui_state.params.get("JetlinkLink") in (1, 2, 3))
+
+    self.main_items = [self.current_model_info, self.select_model_btn, self.cancel_download_btn, self.refresh_btn, self.clear_cache_btn,
+                       self.blendful_toggle, self.jetlink_toggle, self.jetlink_info, self.charge_toggle]
     self._scroller.add_widgets(self.main_items)
+
+  def _set_charge(self, value):
+    if _jetlink_editable() and ui_state.params.get("JetlinkLink") == 2:
+      ui_state.params.put_bool("JetlinkChargePhone", value, block=True)
+    self.charge_toggle.set_checked(ui_state.params.get_bool("JetlinkChargePhone"))
 
   def _model_selection_running(self):
     return self._model_selection is not None and self._model_selection.worker.is_alive()
@@ -167,8 +253,9 @@ class ModelsLayoutMici(NavScroller):
     active = active_source()
     for source, label in (("qcom", tr("small models")), ("chestnut", tr("big models"))):
       bundle = get_selected_bundle(ui_state.params, source)
-      value = (bundle.internalName if bundle else default_model_name(source)).lower()
-      if source == active and (ui_state.is_offroad() or carrying_model()[1] == (bundle.internalName if bundle else default_model_name(source))):
+      name = bundle.internalName if bundle else default_model_name(source)
+      value = name.lower()
+      if source == active and (ui_state.is_offroad() or carrying_model()[:2] == (source, name)):
         value += f" ({tr('selected') if ui_state.is_offroad() else tr('active')})"
       btn = BigButton(label.lower(), value=value)
       btn.set_click_callback(lambda s=source: self._select_hardware(s))
@@ -252,6 +339,17 @@ class ModelsLayoutMici(NavScroller):
 
   def _update_state(self):
     super()._update_state()
+
+    self.jetlink_toggle.refresh()
+    if self.jetlink_info.is_visible:
+      phase, detail = _jetlink_status()
+      link = ui_state.jetlink
+      connected = link is not None and link.holds_port and link.present and not ui_state.chestnut_present
+      self.jetlink_info.current_model_text.set_text(self.jetlink_toggle.value + ("  |  " + tr("connected") if connected else ""))
+      self.jetlink_info.info_header.set_text(phase)
+      self.jetlink_info.info_text.set_text(detail)
+    if self.charge_toggle.is_visible:
+      self.charge_toggle.set_checked(ui_state.params.get_bool("JetlinkChargePhone"))
 
     self.select_model_btn.set_enabled(ui_state.is_offroad() and not self._model_selection_running())
     self.cancel_download_btn.set_visible(False)

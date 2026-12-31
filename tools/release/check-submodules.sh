@@ -31,12 +31,16 @@ while read -r hash submodule ref; do
       exit 1
     fi
   else
-    git -C "$submodule" fetch --depth 100 origin master
-    git -C "$submodule" branch -r --contains "$hash" | grep "origin/master"
+    branch=master
+    if [ "$submodule" = "jetlink_repo" ]; then
+      branch=main
+    fi
+    git -C "$submodule" fetch --depth 100 origin "$branch"
+    git -C "$submodule" branch -r --contains "$hash" | grep "origin/$branch$"
     if [ "$?" -eq 0 ]; then
       echo "$submodule ok"
     else
-      echo "$submodule: $hash not on master"
+      echo "$submodule: $hash not on $branch"
       exit 1
     fi
   fi

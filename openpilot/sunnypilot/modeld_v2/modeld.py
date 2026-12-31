@@ -39,8 +39,10 @@ from openpilot.selfdrive.modeld.turn_signals import fresh_turn_signal_active
 from openpilot.sunnypilot.selfdrive.controls.lib.honda_eps.atm_settings import selected as insight_atm_selected
 from openpilot.selfdrive.controls.lib import honda_angle_timing
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value
-from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
+from openpilot.selfdrive.modeld.modeld import ChestnutGpuState, LAT_SMOOTH_SECONDS, LONG_SMOOTH_SECONDS
 
+from openpilot.selfdrive.modeld.jetlink_inputs import host_times
+from openpilot.sunnypilot import jetlink_adapter
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
 from openpilot.sunnypilot.modeld_v2.blendful import Blendful
@@ -293,7 +295,8 @@ def main(demo=False):
   override = _find_driving_pkl(None) is not None
   if not override and not bundle_ready(get_active_bundle(chestnut=False)):
     raise RuntimeError("Driving model unavailable: QCOM standby failed startup validation")
-  CHESTNUT = (chestnut_present() or cable_connected()) and (override or bundle_ready(get_active_bundle(chestnut=True)))
+  CHESTNUT = ((chestnut_present() or (cable_connected() and not jetlink_adapter.link_holds_port()))
+              and (override or bundle_ready(get_active_bundle(chestnut=True))))
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000
@@ -359,6 +362,11 @@ def main(demo=False):
     params.put_bool("ChestnutActive", model is not None)
   if model is None:
     model = small_model
+  jetlink = jetlink_adapter.hooks()
+  if jetlink.prepare(CHESTNUT):
+    # drives as the small model until the big one is ready
+    model = jetlink.attach(model, small_model, cam_w, cam_h)
+  joined = hasattr(model, 'handovers')
   params.put_bool("ChestnutLoading", False)
   assert model is not None
   cloudlog.warning(f"models loaded in {time.monotonic() - st:.1f}s, modeld starting")
@@ -461,7 +469,9 @@ def main(demo=False):
       model.PLANPLUS_CONTROL = params.get("PlanplusControl", return_default=True)
       camera_offset_helper.load_offset(params, ramp_from_zero=insight)
       blendful_enabled = params.get_bool("Blendful")
-    lat_delay = model.lat_delay + model.LAT_SMOOTH_SECONDS
+    # A join or fallback can occur during run(). Always prepare the current local bundle's exact inputs.
+    local_model = small_model if joined else model
+    lat_delay = local_model.lat_delay + local_model.LAT_SMOOTH_SECONDS
     if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
       device_from_calib_euler = np.array(sm["extrinsicsCalibration"].rpyCalib, dtype=np.float32)
       dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['narrowRoadCameraState'].sensor))]
@@ -488,17 +498,19 @@ def main(demo=False):
     run_count = run_count + 1
 
     frame_drop_ratio = frames_dropped / (1 + frames_dropped)
+    if joined:
+      model.frame_drop_ratio = frame_drop_ratio
 
-    bufs = {name: buf_extra if 'big' in name else buf_main for name in model.vision_input_names}
-    transforms = {name: model_transform_extra if 'big' in name else model_transform_main for name in model.vision_input_names}
+    bufs = {name: buf_extra if 'big' in name else buf_main for name in local_model.vision_input_names}
+    transforms = {name: model_transform_extra if 'big' in name else model_transform_main for name in local_model.vision_input_names}
     transforms['light'] = model_transform_light
 
     frame_delay = DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
     action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
     lat_action_t = lat_delay + frame_delay + action_delay
     if atm_angle_mode:
-      timed_head = ('action_t' in model.numpy_inputs and
-                    ('action' in model.vision_output_slices or any('action' in slices for slices in model._policy_slices_list)))
+      timed_head = ('action_t' in local_model.numpy_inputs and
+                    ('action' in local_model.vision_output_slices or any('action' in slices for slices in local_model._policy_slices_list)))
       model.lat_delay, lat_action_t = honda_angle_timing.model_times(sm["lateralDelay"].lateralDelay, frame_delay, action_delay, atm_lookahead, timed_head)
       lat_delay = model.lat_delay
     long_action_t = long_delay + frame_delay + action_delay
@@ -513,6 +525,11 @@ def main(demo=False):
 
     if 'action_t' in model.numpy_inputs:
       inputs['action_t'] = np.array([lat_action_t, long_action_t], dtype=np.float32)
+
+    if joined:
+      host_delay = sm['lateralDelay'].lateralDelay if atm_angle_mode else model.lat_delay + LAT_SMOOTH_SECONDS
+      inputs['jetlink_times'] = host_times(host_delay, CP.longitudinalActuatorDelay + LONG_SMOOTH_SECONDS, frame_delay, action_delay,
+                                          atm_angle_mode, atm_lookahead)
 
     if 'fidx' in model.numpy_inputs:
       inputs['fidx'] = np.full(model.numpy_inputs['fidx'].shape, 3.0, dtype=np.float32)
@@ -532,14 +549,19 @@ def main(demo=False):
       params.put_bool("ChestnutActive", False)
       assert small_model is not None
       model = small_model
+      joined = False
       if chestnut_state is not None:
         chestnut_state.big = False
       run_count = 0
       model_output = None
     mt2 = time.perf_counter()
     model_execution_time = mt2 - mt1
+    if jetlink.handed_over(model):  # a switch stalls a frame or two
+      run_count, frame_drop_ratio = 0, 0.
 
     if model_output is not None:
+      if joined and model.chestnut:
+        lat_action_t, long_action_t = inputs['jetlink_times'][int('action' in model_output)]
       modelv2_send = messaging.new_message('modelV2')
       drivingdata_send = messaging.new_message('drivingModelData')
       posenet_send = messaging.new_message('cameraOdometry')
@@ -573,6 +595,8 @@ def main(demo=False):
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid
+      if joined:
+        mdv2sp_send.modelDataV2SP.acceleratorState = jetlink.state(model)
       mdv2sp_send.modelDataV2SP.laneTurnDirection = DH.lane_turn_direction
       mdv2sp_send.modelDataV2SP.blendfulCurvature = blendful.curvature
       mdv2sp_send.modelDataV2SP.blendfulTrust = float(blendful.trust)

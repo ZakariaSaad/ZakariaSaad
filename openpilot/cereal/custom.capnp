@@ -360,6 +360,8 @@ struct OnroadEventSP @0xda96579883444c35 {
     e2eChime @23;
     laneChangeRoadEdge @24;
     bigModelReady @25;
+    bigModelAvailable @26;
+    bigModelLinkLost @27;
   }
 }
 
@@ -475,6 +477,16 @@ struct ModelDataV2SP @0xa1680744031fdb2d {
   blendfulLeftProb @7 :Float32;
   blendfulRightProb @8 :Float32;
   blendfulLaneWidth @9 :Float32;
+  acceleratorState @10 :AcceleratorState;
+
+  enum AcceleratorState {
+    none @0;
+    joining @1;
+    retrying @2;
+    ready @3;
+    running @4;
+    unavailable @5;
+  }
 
   enum TurnDirection {
     none @0;

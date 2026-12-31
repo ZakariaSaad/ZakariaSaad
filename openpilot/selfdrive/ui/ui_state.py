@@ -15,6 +15,7 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.common.hardware import HARDWARE, PC
 from openpilot.common.hardware.usb import cable_connected, get_usb_state, is_chestnut_usb_id, usb_host_connected
 from openpilot.selfdrive.modeld.helpers import chestnut_compiled
+from openpilot.sunnypilot import jetlink_adapter
 from openpilot.selfdrive.selfdrived.alertmanager import OFFROAD_ALERTS
 
 from openpilot.selfdrive.ui.sunnypilot.ui_state import UIStateSP, DeviceSP
@@ -24,6 +25,7 @@ BACKLIGHT_MIN = 30  # the lowest backlight the display shows properly
 # auto brightness goes below the backlight's floor by dimming the UI, down to 40% black
 BRIGHTNESS_MIN = BACKLIGHT_MIN * 0.6 if HARDWARE.get_device_type() == "mici" else BACKLIGHT_MIN
 PARAM_UPDATE_TIME = 1 / 5.0
+JETLINK_OUTPUT_FRESH = 0.25  # jetlink.openpilot.status.OUTPUT_FRESH
 
 
 class UIStatus(Enum):
@@ -101,6 +103,7 @@ class UIState(UIStateSP):
     self.always_on_dm: bool = self.params.get_bool("AlwaysOnDM")
     self.navigation_enabled: bool = self.params.get_bool("NavigationEnabled")
     self.nav_destination_set: bool = self.params.get("NavDestination") is not None
+    self.jetlink = None
     self.chestnut_present: bool = False
     self.chestnut_compiled: bool = chestnut_compiled()
     self.chestnut_active: bool | None = None
@@ -225,17 +228,58 @@ class UIState(UIStateSP):
       if self.started:
         self._started_frame = self.sm.frame
         self.started_time = time.monotonic()
-        self.chestnut_present = self.sm["deviceState"].chestnutPresent or (self.chestnut_compiled and self.usb_connected and not usb_host_connected())
+        # Match modeld's enumeration grace period. A Jetlink host is not a booting Chestnut.
+        self.chestnut_present = self.sm["deviceState"].chestnutPresent or (
+          self.chestnut_compiled and self.usb_connected and not usb_host_connected() and not jetlink_adapter.link_holds_port())
 
       for callback in self._offroad_transition_callbacks:
         callback()
 
       self._started_prev = self.started
 
+  @property
+  def jetlink_holds_port(self) -> bool:
+    return (link := self.jetlink) is not None and link.holds_port
+
+  def _jetlink_fresh(self, service: str) -> bool:
+    return (self.received_since_started(service) and self.sm.alive[service] and self.sm.valid[service] and
+            0 <= time.monotonic() - self.sm.logMonoTime[service] * 1e-9 < JETLINK_OUTPUT_FRESH)
+
+  @property
+  def jetlink_state(self) -> str:
+    if self.started and self._jetlink_fresh("modelDataV2SP"):
+      return str(self.sm["modelDataV2SP"].acceleratorState)
+    return "none"
+
+  def _jetlink_icon(self, link) -> ChestnutState:
+    try:
+      seen = self.received_since_started("modelV2")
+      state = self.jetlink_state
+      big = state == "running" and self._jetlink_fresh("modelV2") and self.sm["modelV2"].big
+      if link.holds_port and not link.present:
+        return ChestnutState.DISCONNECTED
+      if link.reason or state == "unavailable":
+        return ChestnutState.FAILED
+      icon = link.icon(self.started, seen, big, state)
+      # The engine can be ready while still awaiting disengagement. A
+      # runtime record alone must not turn the icon green after a hand-back.
+      if icon == "waiting" or (icon == "active" and not big):
+        return ChestnutState.LOADING
+      return ChestnutState(icon)
+    except Exception:
+      return ChestnutState.DISCONNECTED
+
   def _update_chestnut_state(self) -> None:
     detected = self.sm["deviceState"].chestnutPresent
     if not self.started:
       self.chestnut_present = detected
+
+    # Keep real hardware and the drive's latched Chestnut failure state authoritative.
+    if not detected and not self.chestnut_present and (link := self.jetlink) is not None and link.enabled:
+      self.chestnut_state = self._jetlink_icon(link)
+      return
+
+    if not self.started:
       self.chestnut_state = (ChestnutState.FAILED if self.chestnut_alert else
                              ChestnutState.READY if detected and self.chestnut_compiled else
                              ChestnutState.UNCOMPILED if detected else ChestnutState.DISCONNECTED)
@@ -273,6 +317,8 @@ class UIState(UIStateSP):
     self.personality_param = self.params.get("LongitudinalPersonality", return_default=True)
     self.navigation_enabled = self.params.get_bool("NavigationEnabled")
     self.nav_destination_set = self.params.get("NavDestination") is not None
+    link = jetlink_adapter.hooks().status() if jetlink_adapter.link_on() else None
+    self.jetlink = link
     self.chestnut_active = self.params.get("ChestnutActive")
     self.chestnut_loading = self.params.get_bool("ChestnutLoading")
     self.chestnut_alert = any(self.params.get(k) is not None for k, a in OFFROAD_ALERTS.items() if k.startswith("Offroad_Chestnut") and a["severity"] >= 0)
@@ -283,6 +329,9 @@ class UIState(UIStateSP):
         self.usb_connected = True
         self.usb_connected_ts = now
         self.usb_unknown = False
+      elif link is not None and link.holds_port and link.present:
+        self.usb_unknown = False
+        self.usb_connected_ts = now
       elif self.usb_connected_ts is not None and now - self.usb_connected_ts > 10.:
         self.usb_unknown = not any(is_chestnut_usb_id(d["vendorId"], d["productId"], True) for d in get_usb_state())
         self.usb_connected_ts = None

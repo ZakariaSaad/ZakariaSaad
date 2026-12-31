@@ -48,6 +48,8 @@ from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
+from openpilot.selfdrive.modeld.jetlink_inputs import host_times
+from openpilot.sunnypilot import jetlink_adapter
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
@@ -61,7 +63,8 @@ BIG_MODEL_TIMEOUT = 60
 
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
-                          lat_action_t: float, long_action_t: float, v_ego: float, *,
+                          lat_action_t: float, long_action_t: float, v_ego: float,
+                          blendful: Callable[[float], float] | None = None, *,
                           turn_signal_active: bool = False, atm_angle_mode: bool = False, insight: bool = False) -> log.ModelDataV2.Action:
   if 'action' not in model_output:
     plan = model_output['plan'][0]
@@ -77,6 +80,8 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
   else:
     desired_accel = model_output['action'][0,1]
     desired_curvature = model_output['action'][0,0] / (max(1.0 if turn_signal_active else 2.5, v_ego))**2
+  if blendful is not None:  # modeld_v2, driving Jetlink's big model
+    desired_curvature += blendful(desired_curvature)
   stop = should_stop(v_ego, desired_accel)
   desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, LONG_SMOOTH_SECONDS)
   if v_ego > (0.6 if insight and not turn_signal_active else MIN_LAT_CONTROL_SPEED):
@@ -255,7 +260,7 @@ def main(demo=False):
   cloudlog.warning("modeld init")
 
   # a cable is a chestnut on its way, unless a USB host is on it
-  CHESTNUT = chestnut_compiled() and (chestnut_present() or (cable_connected() and not usb_host_connected()))
+  CHESTNUT = chestnut_compiled() and (chestnut_present() or (cable_connected() and not usb_host_connected() and not jetlink_adapter.link_holds_port()))
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000
@@ -320,6 +325,11 @@ def main(demo=False):
   if model is None:
     model = small_model
   assert model is not None
+  jetlink = jetlink_adapter.hooks()
+  if jetlink.prepare(CHESTNUT):
+    # drives as the small model until the big one is ready
+    model = jetlink.attach(model, small_model, cam_w, cam_h)
+  joined = hasattr(model, 'handovers')
   params.put_bool("ChestnutLoading", False)
   cloudlog.warning(f"models loaded in {time.monotonic() - st:.1f}s, modeld starting")
 
@@ -431,6 +441,8 @@ def main(demo=False):
     run_count = run_count + 1
 
     frame_drop_ratio = frames_dropped / (1 + frames_dropped)
+    if joined:
+      model.frame_drop_ratio = frame_drop_ratio
 
     bufs = {name: buf_extra if 'big' in name else buf_main for name in model.vision_input_names}
     transforms = {name: model_transform_extra if 'big' in name else model_transform_main for name in model.vision_input_names}
@@ -438,7 +450,8 @@ def main(demo=False):
     action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
     lat_action_t = lat_delay + frame_delay + action_delay
     if atm_angle_mode:
-      timed_head = 'action' in model.output_slices and 'action_t' in model.npy
+      local_model = small_model if joined and small_model is not None else model
+      timed_head = 'action' in local_model.output_slices and 'action_t' in local_model.npy
       model.lat_delay, lat_action_t = honda_angle_timing.model_times(sm["lateralDelay"].lateralDelay, frame_delay, action_delay, atm_lookahead, timed_head)
     long_action_t = long_delay + frame_delay + action_delay
     inputs: dict[str, np.ndarray] = {
@@ -446,6 +459,9 @@ def main(demo=False):
       'traffic_convention': traffic_convention,
       'action_t': np.array([lat_action_t, long_action_t], dtype=np.float32),
     }
+
+    if joined:
+      inputs['jetlink_times'] = host_times(lat_delay, long_delay, frame_delay, action_delay, atm_angle_mode, atm_lookahead)
 
     mt1 = time.perf_counter()
     try:
@@ -460,6 +476,7 @@ def main(demo=False):
       params.put_bool("ChestnutActive", False)
       assert small_model is not None
       model = small_model
+      joined = False
       assert model is not None
       if chestnut_state is not None:
         chestnut_state.big = False
@@ -467,8 +484,12 @@ def main(demo=False):
       model_output = None
     mt2 = time.perf_counter()
     model_execution_time = mt2 - mt1
+    if jetlink.handed_over(model):  # a switch stalls a frame or two
+      run_count, frame_drop_ratio = 0, 0.
 
     if model_output is not None:
+      if joined and model.chestnut:
+        lat_action_t, long_action_t = inputs['jetlink_times'][int('action' in model_output)]
       modelv2_send = messaging.new_message('modelV2')
       drivingdata_send = messaging.new_message('drivingModelData')
       posenet_send = messaging.new_message('cameraOdometry')
@@ -493,6 +514,8 @@ def main(demo=False):
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid
+      if joined:
+        mdv2sp_send.modelDataV2SP.acceleratorState = jetlink.state(model)
       mdv2sp_send.modelDataV2SP.laneTurnDirection = DH.lane_turn_direction
 
       fill_driving_model_data(drivingdata_send, modelv2_send)

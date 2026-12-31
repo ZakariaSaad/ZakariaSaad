@@ -177,6 +177,65 @@ class PythonProcess(ManagerProcess):
     self.shutting_down = False
 
 
+class RestartingPythonProcess(PythonProcess):
+  """Restart a lost gadget owner, throttling repeated early failures."""
+  QUICK_DEATH = 10.
+  MAX_BACKOFF = 300.
+  started_at = 0.
+  backoff = 0.
+  next_start = 0.
+  stop_deadline = 0.
+
+  def _defer(self, now: float) -> None:
+    self.backoff = min(self.MAX_BACKOFF, 2 * self.backoff or self.QUICK_DEATH)
+    self.next_start = now + self.backoff
+    cloudlog.warning(f"{self.name} failed, retrying in {self.backoff:.0f} s")
+
+  def start(self) -> None:
+    now = time.monotonic()
+    if self.shutting_down:
+      self.stop(block=False)
+    elif self.proc is not None and self.proc.exitcode is not None:
+      super().stop()  # reap the exited owner before starting a replacement
+      if now - self.started_at < self.QUICK_DEATH:
+        self._defer(now)
+      else:
+        self.backoff = 0.
+    if self.proc is not None or now < self.next_start:
+      return
+
+    self.started_at = now
+    try:
+      super().start()
+    except Exception:
+      self.proc = None
+      cloudlog.exception(f"failed to start {self.name}")
+      self._defer(now)
+
+  def stop(self, retry=True, block=True, sig=None):
+    # Mode changes can interrupt a slow FunctionFS close. Keep manager
+    # ticking through the normal five-second grace, even if re-enabled.
+    self.next_start = self.backoff = 0.
+    if self.proc is None or self.proc.exitcode is not None:
+      return super().stop()
+    try:
+      if not self.shutting_down:
+        self.stop_deadline = time.monotonic() + 5.
+        self.shutting_down = True
+        self.signal(signal.SIGINT if sig is None else sig)
+      if block:
+        join_process(self.proc, self.stop_deadline - time.monotonic())
+      if retry and self.proc.exitcode is None and time.monotonic() >= self.stop_deadline:
+        self.signal(signal.SIGKILL)
+        if block:
+          join_process(self.proc, 0.1)
+    except ProcessLookupError:
+      pass  # the owner finished between the poll and the signal
+    if self.proc.exitcode is not None:
+      return super().stop()
+    return None
+
+
 class DaemonProcess(ManagerProcess):
   """Python process that has to stay running across manager restart.
   This is used for athena so you don't lose SSH access when restarting manager."""

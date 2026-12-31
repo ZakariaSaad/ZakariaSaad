@@ -27,7 +27,7 @@ from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware import HARDWARE
 
 from openpilot.sunnypilot.mads.mads import ModularAssistiveDrivingSystem
-from openpilot.sunnypilot import get_sanitize_int_param
+from openpilot.sunnypilot import get_sanitize_int_param, jetlink_adapter
 from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
@@ -154,7 +154,9 @@ class SelfdriveD:
     self.state_machine = StateMachine()
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
-    self.ignored_processes = {'mapd', }
+    self.jetlink_swaps = jetlink_adapter.hooks().swap_events(DT_CTRL)
+    # a dead link owner costs the big model, never engagement
+    self.ignored_processes = {'mapd', jetlink_adapter.OWNER}
 
     # Determine startup event
     is_remote = build_metadata.openpilot.comma_remote or build_metadata.openpilot.sunnypilot_remote
@@ -183,6 +185,23 @@ class SelfdriveD:
     self.car_events_sp = CarSpecificEventsSP(self.CP, self.CP_SP)
 
     self.button_state_tracker = ButtonStateTracker()
+
+  def update_jetlink_events(self):
+    if self.jetlink_swaps is None:
+      return
+    # The state travels with each model frame. No status files on the controls thread.
+    model_ok = self.sm.alive['modelV2'] and self.sm.valid['modelV2']
+    fresh = model_ok and self.sm.alive['modelDataV2SP'] and self.sm.valid['modelDataV2SP']
+    flags = self.jetlink_swaps.update(fresh, model_ok and self.sm['modelV2'].big, self.enabled or self.mads.enabled,
+                                      state=str(self.sm['modelDataV2SP'].acceleratorState))
+    if flags.offer:
+      self.events_sp.add(custom.OnroadEventSP.EventName.bigModelAvailable)
+    if flags.link_lost:
+      self.events_sp.add(custom.OnroadEventSP.EventName.bigModelLinkLost)
+    if flags.no_entry:
+      self.events.add(EventName.bigModelLoading)
+    if flags.chime:
+      self.events_sp.add(custom.OnroadEventSP.EventName.bigModelReady)
 
   def update_events(self, CS):
     """Compute onroadEvents from carState"""
@@ -216,6 +235,8 @@ class SelfdriveD:
       self.big_model_active = True
     if not self.enabled and not model_unavailable:
       self.big_model_active = False
+
+    self.update_jetlink_events()
 
     if self.sm.recv_frame['lateralManeuverPlan'] > 0:
       self.events.add(EventName.lateralManeuver)
