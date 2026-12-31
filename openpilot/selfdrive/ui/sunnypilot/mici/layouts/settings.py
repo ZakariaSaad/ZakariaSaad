@@ -13,6 +13,7 @@ from openpilot.selfdrive.ui.mici.widgets.dialog import BigConfirmationDialog, Bi
 from openpilot.selfdrive.ui.sunnypilot.mici.layouts.sunnylink import SunnylinkLayoutMici
 from openpilot.selfdrive.ui.sunnypilot.mici.layouts.models import ModelsLayoutMici
 from openpilot.selfdrive.ui.sunnypilot.mici.layouts.honda_longitudinal import HondaLongitudinalLayout
+from openpilot.selfdrive.ui.sunnypilot.mici.layouts.bluetooth import BluetoothLayoutMici
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr
@@ -52,6 +53,12 @@ class SettingsLayoutSP(OP.SettingsLayout):
     models_btn = SettingsBigButton(tr("models"), "", gui_app.texture("../../sunnypilot/selfdrive/assets/offroad/icon_models.png", ICON_SIZE, ICON_SIZE))
     models_btn.set_click_callback(lambda: gui_app.push_widget(models_panel))
 
+    network_btn = self._scroller._items[1]
+    bluetooth_panel = BluetoothLayoutMici()
+    bluetooth_btn = SettingsBigButton(tr("bluetooth"), "",
+                                      gui_app.texture("../../sunnypilot/selfdrive/assets/offroad/icon_bluetooth.png", ICON_SIZE, ICON_SIZE))
+    bluetooth_btn.set_click_callback(lambda: gui_app.push_widget(bluetooth_panel))
+
     honda_longitudinal_panel = HondaLongitudinalLayout()
     honda_longitudinal_btn = SettingsBigButton(tr("Honda longitudinal"))
     honda_longitudinal_btn.set_click_callback(lambda: gui_app.push_widget(honda_longitudinal_panel))
@@ -76,6 +83,7 @@ class SettingsLayoutSP(OP.SettingsLayout):
     items.insert(1, models_btn)
     items.insert(5, sunnylink_btn)
     items.insert(2, honda_longitudinal_btn)
+    items.insert(items.index(network_btn) + 1, bluetooth_btn)
 
     # front slots (only one ever visible at a time): exit-always-offroad, then enable-onroad
     items.insert(0, self._enable_offroad_btn_onroad)
