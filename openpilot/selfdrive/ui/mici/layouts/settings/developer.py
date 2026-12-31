@@ -147,7 +147,6 @@ class DeveloperLayoutMici(NavScroller):
       ("NavigationEnabled", self._navigation_toggle),
       ("LaneCentering", self._lane_centering_toggle),
     )
-    onroad_blocked_toggles = (self._adb_toggle, self._joystick_toggle)
     release_blocked_toggles = (self._joystick_toggle, self._long_maneuver_toggle, self._lat_maneuver_toggle, self._alpha_long_toggle, self._navigation_toggle)
     engaged_blocked_toggles = (self._long_maneuver_toggle, self._lat_maneuver_toggle, self._alpha_long_toggle)
 
@@ -156,8 +155,8 @@ class DeveloperLayoutMici(NavScroller):
       item.set_visible(not ui_state.is_release)
 
     # Disable toggles that require offroad
-    for item in onroad_blocked_toggles:
-      item.set_enabled(lambda: ui_state.is_offroad())
+    self._adb_toggle.set_enabled(lambda: ui_state.is_offroad() and not ui_state.jetlink_holds_port)
+    self._joystick_toggle.set_enabled(ui_state.is_offroad)
 
     # Disable toggles that require not engaged
     for item in engaged_blocked_toggles:

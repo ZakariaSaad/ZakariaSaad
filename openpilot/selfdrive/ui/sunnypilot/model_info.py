@@ -48,6 +48,8 @@ def default_model_name(source: str) -> str:
 
 def big_model_state() -> str | None:
   """'failed' | 'loading' | None, from the same state the icons render."""
+  if ui_state.jetlink is not None and not ui_state.chestnut_present:
+    return None  # The shared icon is reporting the host, not the local big-model slot.
   return {ChestnutState.UNCOMPILED: 'failed',
           ChestnutState.FAILED: 'failed',
           ChestnutState.LOADING: 'loading'}.get(ui_state.chestnut_state)
@@ -57,6 +59,11 @@ def carrying_model() -> tuple[str | None, str | None, str | None]:
   """(source, internal name, display name) of what actually drives. Runner-matched:
   when a Default big cannot carry, stock modeld runs the Default small, never the
   small slot's pick; a custom big uses its configured ordinary small fallback."""
+  link = ui_state.jetlink
+  if ui_state.started and not ui_state.chestnut_present and ui_state.chestnut_state == ChestnutState.ACTIVE and link is not None and link.enabled:
+    name = link.running_checkpoint or link.active_model
+    return "jetlink", name, f"Jetlink | {name}" if name else "Jetlink"
+
   source = active_source()
   if source == "chestnut":
     bundle = get_selected_bundle(ui_state.params, "chestnut")

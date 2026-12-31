@@ -33,6 +33,7 @@ AddOption('--minimal',
 submodule_python_paths = [
   Dir("#").abspath,
   Dir("#msgq_repo").abspath,
+  Dir("#jetlink_repo").abspath,
   Dir("#opendbc_repo").abspath,
   Dir("#rednose_repo").abspath,
   Dir("#teleoprtc_repo").abspath,

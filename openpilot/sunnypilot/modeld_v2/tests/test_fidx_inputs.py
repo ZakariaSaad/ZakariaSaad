@@ -73,7 +73,7 @@ def frame_inputs(state):
                isinstance(node.target, ast.Name) and node.target.id == 'inputs')
   end = next(i for i, node in enumerate(loop.body[start:], start) if isinstance(node, ast.Assign) and
              any(isinstance(target, ast.Name) and target.id == 'mt1' for target in node.targets))
-  namespace = {'np': np, 'model': state, 'vec_desire': np.zeros(8, np.float32),
+  namespace = {'np': np, 'model': state, 'joined': False, 'vec_desire': np.zeros(8, np.float32),
                'traffic_convention': np.array([0., 1.], np.float32), 'v_ego': 21., 'lat_delay': .15,
                'lat_action_t': .225, 'long_action_t': .575}
   exec(compile(ast.Module(body=loop.body[start:end], type_ignores=[]), 'modeld_main_frame_inputs', 'exec'), namespace)

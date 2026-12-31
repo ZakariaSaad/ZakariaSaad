@@ -76,9 +76,17 @@ function launch {
   ln -sfn rednose_repo/rednose rednose
   ln -sfn teleoprtc_repo/teleoprtc teleoprtc
   ln -sfn tinygrad_repo/tinygrad tinygrad
+  ln -sfn jetlink_repo/jetlink jetlink
 
   # hardware specific init
   if [ -f /AGNOS ]; then
+    # USB and iPhone hosts cannot power the comma. Cut draw before manager
+    # starts, leaving the port alone for Off, Wi-Fi and a missing checkout.
+    if [ -f jetlink/comma/jetlink-root.sh ] && [ -f /data/params/d/JetlinkLink ]; then
+      case "$(< /data/params/d/JetlinkLink)" in
+        1|2) sudo -n bash jetlink/comma/jetlink-root.sh boot /data/params/d/JetlinkLink & ;;
+      esac
+    fi
     agnos_init
   fi
 
